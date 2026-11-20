@@ -147,3 +147,74 @@ class TestProcessRebootCause(TestCase):
         with patch.object(sys, "argv", ["process-reboot-cause"]):
             process_reboot_cause.read_reboot_cause_files_and_save_to_db('dpu1')
 
+
+    # Rows of pruned (or otherwise orphaned) history files must not survive in the db
+    @patch("os.listdir", return_value=["file1.json", "file2.json", "file3.json"])
+    @patch("os.path.isfile", return_value=True)
+    @patch("os.path.exists", return_value=True)
+    @patch("os.path.getmtime", side_effect=lambda path: {"file1.json": 1700003000, "file2.json": 1700002000, "file3.json": 1700001000}[os.path.basename(path)])
+    @patch("os.remove")
+    @patch("process_reboot_cause.swsscommon.SonicV2Connector")
+    @patch("process_reboot_cause.MAX_HISTORY_FILES", 2)
+    def test_pruned_records_are_removed_from_db(
+        self, mock_connector, mock_remove, mock_getmtime, mock_exists, mock_isfile, mock_listdir
+    ):
+        def open_history(path, *args, **kwargs):
+            gen_time = {"file1.json": "2024_12_13_03", "file2.json": "2024_12_13_02",
+                        "file3.json": "2024_12_13_01"}[os.path.basename(path)]
+            return mock_open(read_data='{"cause": "reboot", "user": "admin", "time": "t", "comment": "", "gen_time": "%s"}' % gen_time)()
+
+        mock_db = MagicMock()
+        mock_connector.return_value = mock_db
+        # Populated db from an earlier run: the row of the file about to be pruned plus an orphan with no file
+        mock_db.keys.return_value = ["REBOOT_CAUSE|2024_12_13_03", "REBOOT_CAUSE|2024_12_13_02",
+                                     "REBOOT_CAUSE|2024_12_13_01", "REBOOT_CAUSE|2001_01_01_00",
+                                     "REBOOT_CAUSE|DPU0|2024_12_13_01"]  # module-scoped row, not ours
+
+        with patch("builtins.open", side_effect=open_history):
+            process_reboot_cause.read_reboot_cause_files_and_save_to_db('npu')
+
+        mock_db.keys.assert_called_once_with(mock_db.STATE_DB, "REBOOT_CAUSE|*")
+        deleted = {call.args[1] for call in mock_db.delete.call_args_list}
+        self.assertEqual(deleted, {"REBOOT_CAUSE|2024_12_13_01", "REBOOT_CAUSE|2001_01_01_00"})
+        for call in mock_db.delete.call_args_list:
+            self.assertEqual(call.args[0], mock_db.STATE_DB)
+        mock_remove.assert_called_once()
+        self.assertTrue(mock_remove.call_args.args[0].endswith("file3.json"))
+
+    # The cleanup of one DPU must be scoped to that DPU's keys in CHASSIS_STATE_DB
+    @patch("builtins.open", new_callable=mock_open, read_data='{"cause": "Non-Hardware", "user": "admin", "name": "2024_12_13_01_12_36", "comment": "Switch rebooted DPU", "device": "DPU0", "time": "Fri Dec 13 01:12:36 AM UTC 2024", "boot_id": "e4252288-be0d-40ec-8338-d1e5ec206771"}')
+    @patch("os.listdir", return_value=["file1.json"])
+    @patch("os.path.isfile", return_value=True)
+    @patch("os.path.exists", return_value=True)
+    @patch("os.path.getmtime", return_value=1700000000)
+    @patch("os.remove")
+    @patch("process_reboot_cause.swsscommon.SonicV2Connector")
+    def test_dpu_cleanup_is_scoped_to_its_own_keys(
+        self, mock_connector, mock_remove, mock_getmtime, mock_exists, mock_isfile, mock_listdir, mock_open
+    ):
+        mock_db = MagicMock()
+        mock_connector.return_value = mock_db
+        mock_db.keys.return_value = ["REBOOT_CAUSE|DPU0|2024_12_13_01_12_36", "REBOOT_CAUSE|DPU0|2024_12_12_01_12_36"]
+
+        process_reboot_cause.read_reboot_cause_files_and_save_to_db('dpu0')
+
+        mock_db.keys.assert_called_once_with(mock_db.CHASSIS_STATE_DB, "REBOOT_CAUSE|DPU0|*")
+        mock_db.delete.assert_called_once_with(mock_db.CHASSIS_STATE_DB, "REBOOT_CAUSE|DPU0|2024_12_12_01_12_36")
+        mock_remove.assert_not_called()
+
+    # An empty db (keys() returning None) and an empty history directory must not fail
+    @patch("os.listdir", return_value=[])
+    @patch("os.path.exists", return_value=True)
+    @patch("os.remove")
+    @patch("process_reboot_cause.swsscommon.SonicV2Connector")
+    def test_cleanup_with_empty_history_and_empty_db(self, mock_connector, mock_remove, mock_exists, mock_listdir):
+        mock_db = MagicMock()
+        mock_connector.return_value = mock_db
+        mock_db.keys.return_value = None
+
+        process_reboot_cause.read_reboot_cause_files_and_save_to_db('npu')
+
+        mock_db.set.assert_not_called()
+        mock_db.delete.assert_not_called()
+        mock_remove.assert_not_called()
