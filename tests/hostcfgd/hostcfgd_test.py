@@ -893,7 +893,7 @@ class TestDeviceMetaCfgLoad(TestCase):
 
     @mock.patch('hostcfgd.os.path.realpath')
     @mock.patch('hostcfgd.run_cmd')
-    @mock.patch('hostcfgd.run_cmd_output')
+    @mock.patch('hostcfgd.run_container_timezone_cmd')
     @mock.patch('hostcfgd.syslog.syslog')
     def test_load_initial_timezone_different_from_current(self, mock_syslog, mock_run_cmd_output, mock_run_cmd, mock_realpath):
         """ Test initial timezone setting when desired timezone differs from current. """
@@ -911,32 +911,34 @@ class TestDeviceMetaCfgLoad(TestCase):
         mock_run_cmd_output.side_effect = [
             b'/usr/share/zoneinfo/UTC',
             b'',
+            b'',
         ]
 
         self.devmeta_cfg.load(dev_meta)
 
         expected_calls = [
-            call(['timedatectl', 'set-timezone', 'America/New_York']),
+            call(['timedatectl', 'set-timezone', 'America/New_York'], True, True),
             call(['systemctl', 'restart', 'rsyslog'], True, False)
         ]
         mock_run_cmd.assert_has_calls(expected_calls, any_order=False)
 
         expected_calls = [
             call(['docker', 'exec', 'lldp', 'readlink', '/etc/localtime']),
-            call(['docker', 'exec', 'lldp', 'pgrep', 'rsyslogd'], log_err=False),
+            call(['docker', 'exec', 'lldp', 'ln', '-sf', '/usr/share/zoneinfo/America/New_York', '/etc/localtime']),
+            call(['docker', 'exec', 'lldp', 'pgrep', 'rsyslogd']),
         ]
         mock_run_cmd_output.assert_has_calls(expected_calls, any_order=False)
 
         expected_syslog_calls = [
-            call(mock.ANY, 'DeviceMetaCfg: Changing timezone of lldp to America/New_York'),
             call(mock.ANY, 'DeviceMetaCfg: Applied timezone America/New_York'),
-            call(mock.ANY, 'DeviceMetaCfg: Restarted rsyslog after timezone change')
+            call(mock.ANY, 'DeviceMetaCfg: Restarted rsyslog after timezone change'),
+            call(mock.ANY, 'DeviceMetaCfg: Changing timezone of lldp to America/New_York')
         ]
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
 
     @mock.patch('hostcfgd.os.path.realpath')
     @mock.patch('hostcfgd.run_cmd')
-    @mock.patch('hostcfgd.run_cmd_output')
+    @mock.patch('hostcfgd.run_container_timezone_cmd')
     @mock.patch('hostcfgd.syslog.syslog')
     def test_load_initial_timezone_different_from_current_rsyslog_running(self, mock_syslog, mock_run_cmd_output, mock_run_cmd, mock_realpath):
         """ Test initial timezone setting when desired timezone differs from current. """
@@ -953,35 +955,39 @@ class TestDeviceMetaCfgLoad(TestCase):
 
         mock_run_cmd_output.side_effect = [
             b'/usr/share/zoneinfo/UTC',
+            b'',
             b'48',
             b'dependent-startup                EXITED    Nov 19 01:55 AM',
+            b'',
         ]
 
         self.devmeta_cfg.load(dev_meta)
 
         expected_calls = [
-            call(['timedatectl', 'set-timezone', 'America/New_York']),
+            call(['timedatectl', 'set-timezone', 'America/New_York'], True, True),
             call(['systemctl', 'restart', 'rsyslog'], True, False)
         ]
         mock_run_cmd.assert_has_calls(expected_calls, any_order=False)
 
         expected_calls = [
             call(['docker', 'exec', 'lldp', 'readlink', '/etc/localtime']),
-            call(['docker', 'exec', 'lldp', 'pgrep', 'rsyslogd'], log_err=False),
-            call(['docker', 'exec', 'lldp', 'supervisorctl', 'status', 'dependent-startup'], log_err=False),
+            call(['docker', 'exec', 'lldp', 'ln', '-sf', '/usr/share/zoneinfo/America/New_York', '/etc/localtime']),
+            call(['docker', 'exec', 'lldp', 'pgrep', 'rsyslogd']),
+            call(['docker', 'exec', 'lldp', 'supervisorctl', 'status', 'dependent-startup']),
+            call(['docker', 'exec', 'lldp', 'supervisorctl', 'restart', 'rsyslogd']),
         ]
         mock_run_cmd_output.assert_has_calls(expected_calls, any_order=False)
 
         expected_syslog_calls = [
-            call(mock.ANY, 'DeviceMetaCfg: Changing timezone of lldp to America/New_York'),
             call(mock.ANY, 'DeviceMetaCfg: Applied timezone America/New_York'),
-            call(mock.ANY, 'DeviceMetaCfg: Restarted rsyslog after timezone change')
+            call(mock.ANY, 'DeviceMetaCfg: Restarted rsyslog after timezone change'),
+            call(mock.ANY, 'DeviceMetaCfg: Changing timezone of lldp to America/New_York')
         ]
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
 
     @mock.patch('hostcfgd.os.path.realpath')
     @mock.patch('hostcfgd.run_cmd')
-    @mock.patch('hostcfgd.run_cmd_output')
+    @mock.patch('hostcfgd.run_container_timezone_cmd')
     @mock.patch('hostcfgd.syslog.syslog')
     def test_apply_timezone_oserror_exception(self, mock_syslog, mock_run_cmd_output, mock_run_cmd, mock_realpath):
         """ Test OSError exception handling in apply_timezone_if_needed. """
@@ -989,13 +995,10 @@ class TestDeviceMetaCfgLoad(TestCase):
             '/usr/share/zoneinfo/UTC',
             OSError("Permission denied accessing timezone file")
         ]
-        mock_run_cmd_output.side_effect = [
-            CalledProcessError(returncode=1, cmd=['docker', 'exec', 'lldp', 'readlink', '/etc/localtime'], output="Permission denied")
-        ]
         self.devmeta_cfg.apply_timezone_if_needed('America/New_York')
+        mock_run_cmd_output.assert_not_called()
         expected_syslog_calls = [
             call(mock.ANY, 'DeviceMetaCfg: timezone update to America/New_York'),
-            call(mock.ANY, 'DeviceMetaCfg: Failed to change timezone of lldp to America/New_York: Command \'[\'docker\', \'exec\', \'lldp\', \'readlink\', \'/etc/localtime\']\' returned non-zero exit status 1.'),
             call(mock.ANY, 'DeviceMetaCfg: Invalid timezone files for /etc/localtime America/New_York: Permission denied accessing timezone file')
         ]
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
@@ -1003,7 +1006,7 @@ class TestDeviceMetaCfgLoad(TestCase):
 
     @mock.patch('hostcfgd.os.path.realpath')
     @mock.patch('hostcfgd.run_cmd')
-    @mock.patch('hostcfgd.run_cmd_output')
+    @mock.patch('hostcfgd.run_container_timezone_cmd')
     @mock.patch('hostcfgd.syslog.syslog')
     def test_apply_timezone_subprocess_exception(self, mock_syslog, mock_run_cmd_output, mock_run_cmd, mock_realpath):
         """ Test subprocess.CalledProcessError exception handling in apply_timezone_if_needed. """
@@ -1011,24 +1014,21 @@ class TestDeviceMetaCfgLoad(TestCase):
             '/usr/share/zoneinfo/UTC',
             '/usr/share/zoneinfo/America/New_York'
         ]
-        mock_run_cmd_output.side_effect = [
-            CalledProcessError(returncode=1, cmd=['docker', 'exec', 'lldp', 'readlink', '/etc/localtime'], output="Unknown")
-        ]
         mock_run_cmd.side_effect = [
             CalledProcessError(returncode=1, cmd=['timedatectl', 'set-timezone', 'America/New_York'], output="Invalid timezone"),
             None
         ]
         self.devmeta_cfg.apply_timezone_if_needed('America/New_York')
+        mock_run_cmd_output.assert_not_called()
         expected_syslog_calls = [
             call(mock.ANY, 'DeviceMetaCfg: timezone update to America/New_York'),
-            call(mock.ANY, 'DeviceMetaCfg: Failed to change timezone of lldp to America/New_York: Command \'[\'docker\', \'exec\', \'lldp\', \'readlink\', \'/etc/localtime\']\' returned non-zero exit status 1.'),
             call(mock.ANY, 'DeviceMetaCfg: Failed to set-timezone America/New_York and restart rsyslog: Command \'[\'timedatectl\', \'set-timezone\', \'America/New_York\']\' returned non-zero exit status 1.')
         ]
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
 
     @mock.patch('hostcfgd.os.path.realpath')
     @mock.patch('hostcfgd.run_cmd')
-    @mock.patch('hostcfgd.run_cmd_output')
+    @mock.patch('hostcfgd.run_container_timezone_cmd')
     @mock.patch('hostcfgd.syslog.syslog')
     def test_apply_timezone_general_exception(self, mock_syslog, mock_run_cmd_output, mock_run_cmd, mock_realpath):
         """ Test general Exception handling in apply_timezone_if_needed. """
@@ -1037,18 +1037,17 @@ class TestDeviceMetaCfgLoad(TestCase):
             '/usr/share/zoneinfo/America/New_York'
         ]
         mock_run_cmd.side_effect = RuntimeError("Unexpected system error")
-        mock_run_cmd_output.side_effect = RuntimeError("Unexpected system error")
         self.devmeta_cfg.apply_timezone_if_needed('America/New_York')
+        mock_run_cmd_output.assert_not_called()
         expected_syslog_calls = [
             call(mock.ANY, 'DeviceMetaCfg: timezone update to America/New_York'),
-            call(mock.ANY, 'DeviceMetaCfg: Failed to change timezone of lldp to America/New_York: Unexpected system error'),
             call(mock.ANY, 'DeviceMetaCfg: Failed to apply timezone America/New_York: Unexpected system error')
         ]
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
 
     @mock.patch('hostcfgd.os.path.realpath')
     @mock.patch('hostcfgd.run_cmd')
-    @mock.patch('hostcfgd.run_cmd_output')
+    @mock.patch('hostcfgd.run_container_timezone_cmd')
     @mock.patch('hostcfgd.syslog.syslog')
     def test_apply_timezone_no_change_needed(self, mock_syslog, mock_run_cmd_output, mock_run_cmd, mock_realpath):
         """ Test apply_timezone_if_needed when no change is needed. """
@@ -1067,8 +1066,8 @@ class TestDeviceMetaCfgLoad(TestCase):
         mock_run_cmd_output.assert_has_calls(expected_calls, any_order=False)
         expected_syslog_calls = [
             call(mock.ANY, 'DeviceMetaCfg: timezone update to America/New_York'),
-            call(mock.ANY, 'DeviceMetaCfg: No change in timezone for lldp'),
-            call(mock.ANY, 'DeviceMetaCfg: No change in timezone')
+            call(mock.ANY, 'DeviceMetaCfg: No change in timezone'),
+            call(mock.ANY, 'DeviceMetaCfg: No change in timezone for lldp')
         ]
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
         mock_run_cmd.assert_not_called()
@@ -1086,3 +1085,126 @@ class TestDeviceMetaCfgLoad(TestCase):
         mock_syslog.assert_has_calls(expected_syslog_calls, any_order=False)
         mock_realpath.assert_not_called()
         mock_run_cmd.assert_not_called()
+
+    @parameterized.expand([
+        ('readlink', ['readlink', '/etc/localtime'], b'Error response from daemon: Container abc123 is not running'),
+        ('symlink', ['ln', '-sf', '/usr/share/zoneinfo/Pacific/Fiji', '/etc/localtime'],
+         b'Error response from daemon: Container abc123 is not running'),
+        ('pgrep', ['pgrep', 'rsyslogd'], b'Error response from daemon: Container abc123 is not running'),
+        ('status', ['supervisorctl', 'status', 'dependent-startup'],
+         b'Error response from daemon: Container abc123 is restarting, wait until the container is running'),
+        ('restart', ['supervisorctl', 'restart', 'rsyslogd'], b'unable to upgrade to tcp, received 409'),
+        ('removed', ['readlink', '/etc/localtime'], b'Error response from daemon: No such container: lldp'),
+    ])
+    def test_timezone_lifecycle_interruption(self, name, failed_command, error):
+        commands = []
+
+        def execute(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd[:2] == ['docker', 'inspect']:
+                return b'exited\n'
+            if cmd[:3] == ['docker', 'exec', 'lldp'] and cmd[3:] == failed_command:
+                raise CalledProcessError(1, cmd, output=error)
+            if cmd[3:4] == ['readlink']:
+                return b'/usr/share/zoneinfo/UTC\n'
+            if cmd[3:4] == ['pgrep']:
+                return b'48\n'
+            if cmd[3:5] == ['supervisorctl', 'status']:
+                return b'dependent-startup EXITED\n'
+            return b''
+
+        with mock.patch.object(self.devmeta_cfg, 'get_container_names', return_value=['lldp', 'dhcp_relay']), \
+             mock.patch('hostcfgd.os.path.realpath', side_effect=['UTC', 'Pacific/Fiji']), \
+             mock.patch('hostcfgd.subprocess.check_call', side_effect=execute), \
+             mock.patch('hostcfgd.subprocess.check_output', side_effect=execute), \
+             mock.patch('hostcfgd.syslog.syslog') as logger:
+            self.devmeta_cfg.apply_timezone_if_needed('Pacific/Fiji')
+
+        failed_index = commands.index(['docker', 'exec', 'lldp'] + failed_command)
+        assert not any(cmd[:3] == ['docker', 'exec', 'lldp'] for cmd in commands[failed_index + 1:])
+        assert ['docker', 'exec', 'dhcp_relay', 'supervisorctl', 'restart', 'rsyslogd'] in commands
+        assert commands[0] == ['timedatectl', 'set-timezone', 'Pacific/Fiji']
+        assert self.devmeta_cfg.timezone == 'Pacific/Fiji'
+        assert not any(args[0] == hostcfgd.syslog.LOG_ERR for args, _ in logger.call_args_list)
+        assert any('Deferred timezone update for lldp' in args[1] for args, _ in logger.call_args_list)
+
+    @parameterized.expand([
+        ('readlink', ['readlink', '/etc/localtime'], b'readlink: Permission denied', b'exited\n'),
+        ('symlink', ['ln', '-sf', '/usr/share/zoneinfo/Pacific/Fiji', '/etc/localtime'],
+         b'ln: Permission denied', b'running\n'),
+        ('pgrep', ['pgrep', 'rsyslogd'], b'pgrep: cannot open /proc', b'running\n'),
+        ('running_conflict', ['supervisorctl', 'restart', 'rsyslogd'],
+         b'unable to upgrade to tcp, received 409', b'running\n'),
+        ('paused_conflict', ['supervisorctl', 'restart', 'rsyslogd'],
+         b'unable to upgrade to tcp, received 409', b'paused\n'),
+    ])
+    def test_timezone_unexpected_container_error(self, name, failed_command, error, state):
+        commands = []
+
+        def execute(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd[:2] == ['docker', 'inspect']:
+                return state
+            if cmd[:3] == ['docker', 'exec', 'lldp'] and cmd[3:] == failed_command:
+                raise CalledProcessError(1, cmd, output=error)
+            if cmd[3:4] == ['readlink']:
+                return b'/usr/share/zoneinfo/UTC\n'
+            if cmd[3:4] == ['pgrep']:
+                return b'48\n'
+            if cmd[3:5] == ['supervisorctl', 'status']:
+                return b'dependent-startup EXITED\n'
+            return b''
+
+        with mock.patch('hostcfgd.os.path.realpath', side_effect=['UTC', 'Pacific/Fiji']), \
+             mock.patch('hostcfgd.subprocess.check_call', side_effect=execute), \
+             mock.patch('hostcfgd.subprocess.check_output', side_effect=execute), \
+             mock.patch('hostcfgd.syslog.syslog') as logger:
+            self.devmeta_cfg.apply_timezone_if_needed('Pacific/Fiji')
+
+        failures = [args[1] for args, _ in logger.call_args_list if args[0] == hostcfgd.syslog.LOG_ERR]
+        assert len(failures) == 1
+        assert error.decode() in failures[0]
+        failed_index = commands.index(['docker', 'exec', 'lldp'] + failed_command)
+        assert not any(cmd[:3] == ['docker', 'exec', 'lldp'] for cmd in commands[failed_index + 1:])
+
+    @parameterized.expand([('no_rsyslog', False), ('running_rsyslog', True)])
+    def test_timezone_host_before_container(self, name, rsyslog_running):
+        commands = []
+
+        def execute(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd[3:4] == ['readlink']:
+                return b'/usr/share/zoneinfo/UTC\n'
+            if cmd[3:4] == ['pgrep']:
+                if not rsyslog_running:
+                    raise CalledProcessError(1, cmd, output=b'')
+                return b'48\n'
+            if cmd[3:5] == ['supervisorctl', 'status']:
+                raise CalledProcessError(3, cmd, output=b'dependent-startup EXITED\n')
+            return b''
+
+        with mock.patch('hostcfgd.os.path.realpath', side_effect=['UTC', 'Pacific/Fiji']), \
+             mock.patch('hostcfgd.subprocess.check_call', side_effect=execute), \
+             mock.patch('hostcfgd.subprocess.check_output', side_effect=execute), \
+             mock.patch('hostcfgd.syslog.syslog') as logger:
+            self.devmeta_cfg.apply_timezone_if_needed('Pacific/Fiji')
+
+        assert commands[:2] == [
+            ['timedatectl', 'set-timezone', 'Pacific/Fiji'], ['systemctl', 'restart', 'rsyslog']]
+        assert ['docker', 'exec', 'lldp', 'ln', '-sf', '/usr/share/zoneinfo/Pacific/Fiji', '/etc/localtime'] in commands
+        restarted = ['docker', 'exec', 'lldp', 'supervisorctl', 'restart', 'rsyslogd'] in commands
+        assert restarted == rsyslog_running
+        assert not any(args[0] == hostcfgd.syslog.LOG_ERR for args, _ in logger.call_args_list)
+
+    def test_timezone_host_failure_does_not_defer_to_stale_host(self):
+        self.devmeta_cfg.timezone = 'UTC'
+        with mock.patch('hostcfgd.os.path.realpath', side_effect=['UTC', 'Pacific/Fiji']), \
+             mock.patch('hostcfgd.subprocess.check_call',
+                        side_effect=CalledProcessError(1, ['timedatectl'], output=b'Permission denied')), \
+             mock.patch('hostcfgd.subprocess.check_output') as execute, \
+             mock.patch('hostcfgd.syslog.syslog') as logger:
+            self.devmeta_cfg.apply_timezone_if_needed('Pacific/Fiji')
+
+        execute.assert_not_called()
+        assert self.devmeta_cfg.timezone == 'UTC'
+        assert any(args[0] == hostcfgd.syslog.LOG_ERR for args, _ in logger.call_args_list)
