@@ -149,6 +149,24 @@ class TestProcDockerStatsDaemon(object):
         pdstatsd.update_fipsstats_command()
         assert pdstatsd.state_db.get('STATE_DB', 'FIPS_STATS|state', 'enforced') == "False"
         assert pdstatsd.state_db.get('STATE_DB', 'FIPS_STATS|state', 'enabled') == "True"
+        # The SymCrypt provider is found, so the engine is not checked
+        mock_cmd.assert_called_once_with(['sudo', 'openssl', 'list', '-providers'], ['grep', '-i', 'symcryptprovider'])
+
+    @patch('procdockerstatsd.getstatusoutput_noshell_pipe', side_effect=[([0, 1], ''), ([0, 0], '')])
+    def test_update_fipsstats_command_engine_only(self, mock_cmd):
+        # OpenSSL 1.1.1: no providers, the SymCrypt engine is loaded
+        pdstatsd = procdockerstatsd.ProcDockerStats(procdockerstatsd.SYSLOG_IDENTIFIER)
+        pdstatsd.update_fipsstats_command()
+        assert pdstatsd.state_db.get('STATE_DB', 'FIPS_STATS|state', 'enabled') == "True"
+        mock_cmd.assert_called_with(['sudo', 'openssl', 'engine', '-vv'], ['grep', '-i', 'symcryp'])
+
+    @patch('procdockerstatsd.getstatusoutput_noshell_pipe', return_value=([0, 1], ''))
+    def test_update_fipsstats_command_not_enabled(self, mock_cmd):
+        # Neither the SymCrypt provider nor the SymCrypt engine is loaded
+        pdstatsd = procdockerstatsd.ProcDockerStats(procdockerstatsd.SYSLOG_IDENTIFIER)
+        pdstatsd.update_fipsstats_command()
+        assert pdstatsd.state_db.get('STATE_DB', 'FIPS_STATS|state', 'enabled') == "False"
+        assert mock_cmd.call_count == 2
 
     def test_update_processstats_handles_nosuchprocess(self):
         pdstatsd = procdockerstatsd.ProcDockerStats(procdockerstatsd.SYSLOG_IDENTIFIER)
