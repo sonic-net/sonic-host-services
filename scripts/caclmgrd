@@ -905,10 +905,12 @@ class ControlPlaneAclManager(logger.Logger):
                             self.log_error("CtrlPlane ACL table {} is a IPv4 based table and rule {} is a IPV6 rule! Ignoring rule."
                                            .format(table_name, rule_id))
                             acl_rules.pop(priority)
+                            acl_rule_ids.pop(priority, None)
                         elif (self.is_rule_ipv4(rule_props) and (table_ip_version == 6)):
                             self.log_error("CtrlPlane ACL table {} is a IPv6 based table and rule {} is a IPV4 rule! Ignroing rule."
                                            .format(table_name, rule_id))
                             acl_rules.pop(priority)
+                            acl_rule_ids.pop(priority, None)
 
                 # If we were unable to determine whether this ACL table contains
                 # IPv4 or IPv6 rules, log a message and skip processing this table.
