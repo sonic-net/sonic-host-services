@@ -9,6 +9,31 @@ load("@tar.bzl", "tar")
 
 package(default_visibility = ["//visibility:public"])
 
+_PYTHON_SOURCES = glob([
+    "dldd/**/*.py",
+    "dldd/schemas/*.json",
+    "host_modules/*.py",
+    "utils/*.py",
+])
+
+_SCRIPT_DIR = "sonic_host_services-1.0.data/scripts/"
+_SCRIPTS = [
+    "caclmgrd",
+    "hostcfgd",
+    "featured",
+    "aaastatsd",
+    "procdockerstatsd",
+    "determine-reboot-cause",
+    "process-reboot-cause",
+    "gnoi_shutdown_daemon.py",
+    "switch_platform_init.py",
+    "sonic-host-server",
+    "ldap.py",
+    "console-monitor",
+    "dldd",
+    "dldd-rules-watch",
+]
+
 site_packages(
     name = "sonic-host-services.runtime",
     author = "SONiC Team",
@@ -27,44 +52,16 @@ site_packages(
     ],
     data_prefix = "/usr/local",
     distribution = "sonic-host-services",
-    executable_files = ["sonic_host_services-1.0.data/scripts/" + script for script in [
-        "caclmgrd",
-        "hostcfgd",
-        "featured",
-        "aaastatsd",
-        "procdockerstatsd",
-        "determine-reboot-cause",
-        "process-reboot-cause",
-        "gnoi_shutdown_daemon.py",
-        "switch_platform_init.py",
-        "sonic-host-server",
-        "ldap.py",
-        "console-monitor",
-    ]],
+    executable_files = [_SCRIPT_DIR + script for script in _SCRIPTS],
     extra_requires = {"testing": [
         "parameterized",
         "pytest",
+        "pytest-cov",
         "pyfakefs",
         "sonic-py-common",
         "deepdiff>=6.2.2",
     ]},
-    files = {p: p for p in glob([
-        "host_modules/*.py",
-        "utils/*.py",
-    ])} | {
-        "scripts/caclmgrd": "sonic_host_services-1.0.data/scripts/caclmgrd",
-        "scripts/hostcfgd": "sonic_host_services-1.0.data/scripts/hostcfgd",
-        "scripts/featured": "sonic_host_services-1.0.data/scripts/featured",
-        "scripts/aaastatsd": "sonic_host_services-1.0.data/scripts/aaastatsd",
-        "scripts/procdockerstatsd": "sonic_host_services-1.0.data/scripts/procdockerstatsd",
-        "scripts/determine-reboot-cause": "sonic_host_services-1.0.data/scripts/determine-reboot-cause",
-        "scripts/process-reboot-cause": "sonic_host_services-1.0.data/scripts/process-reboot-cause",
-        "scripts/gnoi_shutdown_daemon.py": "sonic_host_services-1.0.data/scripts/gnoi_shutdown_daemon.py",
-        "scripts/switch_platform_init.py": "sonic_host_services-1.0.data/scripts/switch_platform_init.py",
-        "scripts/sonic-host-server": "sonic_host_services-1.0.data/scripts/sonic-host-server",
-        "scripts/ldap.py": "sonic_host_services-1.0.data/scripts/ldap.py",
-        "scripts/console-monitor": "sonic_host_services-1.0.data/scripts/console-monitor",
-    },
+    files = {p: p for p in _PYTHON_SOURCES} | {"scripts/" + script: _SCRIPT_DIR + script for script in _SCRIPTS},
     headers = "/usr/local/include",
     homepage = "https://github.com/Azure/sonic-buildimage",
     interpreter = "/usr/bin/python3",
@@ -82,6 +79,10 @@ site_packages(
         "PyGObject",
         "pycairo==1.26.1",
         "psutil",
+        "PyYAML",
+        "redis>=3.5.3",
+        "pydantic==2.13.4",
+        "regex>=2024.11.6",
         "sonic-py-common",
         "sonic-utilities",
     ],
@@ -205,9 +206,7 @@ runtime_packages(
 
 filegroup(
     name = "packaging_source_inputs",
-    srcs = ["setup.py"] + glob([
-        "host_modules/*.py",
-        "utils/*.py",
+    srcs = ["setup.py"] + _PYTHON_SOURCES + glob([
         "scripts/*",
         "data/templates/*.j2",
         "data/debian/*",

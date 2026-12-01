@@ -36,9 +36,9 @@ class InstallationTest(unittest.TestCase):
         payload = archive(PYTHON)
         source = Path(SOURCE).parent
         site = 'usr/local/lib/python3.13/dist-packages/'
-        for package in ('host_modules', 'utils'):
-            for path in (source/package).glob('*.py'):
-                self.assertEqual(payload[site+package+'/'+path.name][1], path.read_bytes())
+        for pattern in ('host_modules/*.py', 'utils/*.py', 'dldd/**/*.py', 'dldd/schemas/*.json'):
+            for path in source.glob(pattern):
+                self.assertEqual(payload[site + path.relative_to(source).as_posix()][1], path.read_bytes())
         setup = (source/'setup.py').read_text()
         import ast
         calls = [n for n in ast.walk(ast.parse(setup)) if isinstance(n, ast.Call)]
