@@ -1335,7 +1335,8 @@ def test_dse_retirement_waits_then_retains_inactive_history():
     assert database.values[record.redis_key]["status"] == "INACTIVE"
 
 
-def test_removed_dse_work_is_not_rechecked_during_deferred_retirement():
+@pytest.mark.parametrize("rediscovered", [False, True])
+def test_removed_dse_work_is_not_rechecked_during_deferred_retirement(rediscovered):
     orchestrator, database, plan, item, signature, record = dse_retirement_fixture()
     identity = (item.rule_id, item.component_name)
     execution = orchestrator.correlation.executions[identity]
@@ -1343,9 +1344,11 @@ def test_removed_dse_work_is_not_rechecked_during_deferred_retirement():
     reconciliation = orchestrator.reconciliation[identity]
     queued = plan.control_queue.qsize()
 
+    plan.add_expanded_item(item)
     orchestrator.process_expansion(
         dse_expansion_event(signature, removed_keys=(item.correlation_key,))
     )
+    plan.remove_expanded_item(item.correlation_key)
     assert item.correlation_key not in orchestrator.work_items
     assert identity in orchestrator.reconciliation
 
@@ -1374,8 +1377,32 @@ def test_removed_dse_work_is_not_rechecked_during_deferred_retirement():
     assert identity not in orchestrator.reconciliation
     assert plan.control_queue.qsize() == queued
 
-    orchestrator.process_expansion(dse_expansion_event(signature))
-    assert database.values[record.redis_key]["status"] == "INACTIVE"
+    if rediscovered:
+        plan.add_expanded_item(item)
+        orchestrator.process_expansion(dse_expansion_event(
+            signature, present_instances=(item.component_name,), added_items=(item,)
+        ))
+    orchestrator.tick()
+
+    assert identity not in orchestrator._dse_retirement_candidates
+    assert database.values[record.redis_key]["status"] == (
+        "ACTIVE" if rediscovered else "INACTIVE"
+    )
+
+
+def test_dse_retirement_leaves_expired_inactive_history_absent():
+    orchestrator, database, _, _, signature, record = dse_retirement_fixture(
+        runtime_item=False, record_status="INACTIVE"
+    )
+    identity = (record.rule_id, record.component_name)
+    assert identity in orchestrator._dse_retirement_candidates
+    database.delete(record.redis_key)
+    orchestrator.wall_clock = lambda: 1300
+
+    orchestrator.process_expansion(dse_expansion_event(signature, observed_at=1300))
+
+    assert identity not in orchestrator._dse_retirement_candidates
+    assert not database.hgetall(record.redis_key)
 
 
 def test_dse_retirement_defers_to_remaining_static_scope():

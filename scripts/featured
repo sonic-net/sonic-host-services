@@ -148,7 +148,7 @@ class FeatureHandler(object):
         self._cached_config = {}
         # Service operations that must be retried on a later SET or delayed release.
         self._features_pending_update = set()
-        # Restart policies skipped for absent units must be applied before enabling.
+        # Restart policies skipped for absent units or awaiting a reload.
         self._features_pending_config = set()
         self.is_multi_npu = device_info.is_multi_npu()
         self.is_delayed_enabled = False
@@ -260,23 +260,25 @@ class FeatureHandler(object):
         device_config.update(self._device_running_config)
 
         feature = Feature(feature_name, feature_cfg, device_config)
-        self._cached_config.setdefault(feature_name, Feature(feature_name, {}))
+        cached = self._cached_config.setdefault(feature_name, Feature(feature_name, {}))
 
         # Change auto-restart configuration first.
         # If service reached failed state before this configuration applies (e.g. on boot)
         # the next called self.update_feature_state will start it again. If it will fail
         # again the auto restart will kick-in. Another order may leave it in failed state
         # and not auto restart.
-        if (self._cached_config[feature_name].auto_restart != feature.auto_restart
-                or self._cached_config[feature_name].runtime_type != feature.runtime_type):
+        if (cached.auto_restart != feature.auto_restart
+                or cached.runtime_type != feature.runtime_type
+                or (cached.state == feature.state
+                    and feature_name in self._features_pending_config)):
             syslog.syslog(syslog.LOG_INFO, "Restart policy of feature '{}' changed (runtime {}, auto-restart {})"
                             .format(feature_name, feature.runtime_type, feature.auto_restart))
             self.update_systemd_config(feature)
-            self._cached_config[feature_name].auto_restart = feature.auto_restart
-            self._cached_config[feature_name].runtime_type = feature.runtime_type
+            cached.auto_restart = feature.auto_restart
+            cached.runtime_type = feature.runtime_type
 
         # Retry incomplete service operations even when the requested state is unchanged.
-        if (self._cached_config[feature_name].state != feature.state or
+        if (cached.state != feature.state or
                 feature_name in self._features_pending_update):
             if self.update_feature_state(feature):
                 self.sync_feature_scope(feature)
@@ -284,7 +286,7 @@ class FeatureHandler(object):
                 self.resync_feature_state(feature)
                 self._cached_config[feature_name] = feature
             else:
-                self.resync_feature_state(self._cached_config[feature_name])
+                self.resync_feature_state(cached)
 
     def sync_state_field(self, feature_table):
         """
@@ -317,6 +319,8 @@ class FeatureHandler(object):
         # Perform daemon-reload after all configs are written
         if self.reload_systemd_config():
             self._features_pending_config.difference_update(configured_features)
+        else:
+            self._features_pending_config.update(configured_features)
 
         # Phase 2: Start/stop services without daemon-reloads
         syslog.syslog(syslog.LOG_INFO, "Restarting services")
@@ -523,6 +527,7 @@ class FeatureHandler(object):
 
         if reload:
             if not self.reload_systemd_config():
+                self._features_pending_config.add(feature_config.name)
                 return False
             if configured:
                 self._features_pending_config.discard(feature_config.name)

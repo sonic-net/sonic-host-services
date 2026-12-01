@@ -162,6 +162,7 @@ def test_full_service_restart_reconciles_an_existing_active_fault(
             FAULT_KEY, status="ACTIVE"
         )
 
+    source.set_value(21)
     state_db.fail_reads_with(RuntimeError("restart fault scan unavailable"))
     with integration_environment.running() as second:
         eventually(lambda: state_db.read_failures > 0)
@@ -169,12 +170,10 @@ def test_full_service_restart_reconciles_an_existing_active_fault(
         state_db.clear_failures()
         after = integration_environment.wait_for_row(
             FAULT_KEY,
-            predicate=lambda unused_row: integration_environment.row(
-                "DLDD_STATUS|process_state"
-            ).get("state")
-            == "OK",
+            predicate=lambda row: json.loads(row["events"])[0]["value_read"] == "21",
             status="ACTIVE",
         )
+        integration_environment.wait_for_status("OK")
         assert after["origin_time"] == before["origin_time"]
         assert after["occurrences"] == before["occurrences"]
         assert after["active_rules_checksum"] == before[

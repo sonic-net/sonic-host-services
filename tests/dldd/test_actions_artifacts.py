@@ -1,15 +1,20 @@
 import json
+import os
 import subprocess
 import tarfile
 import threading
 from pathlib import Path
+
+import pytest
 
 from dldd.actions import ActionExecutor, ActionOutput, ActionRunner
 from dldd.artifacts import HostHealthzArtifactClient
 from dldd.command_execution import ShellFreeResult, run_shell_free
 from dldd.hooks import VendorHook, VendorHookRegistry
 from dldd.models import Operation
-from host_modules.healthz_artifacts import HealthzArtifacts
+from host_modules.healthz_artifacts import (
+    MAX_ARTIFACT_BYTES, MAX_PATHS, MAX_REQUEST_BYTES, HealthzArtifacts,
+)
 
 
 class SequenceExecutor(ActionExecutor):
@@ -95,8 +100,6 @@ class RecordingHealthz:
         if method == "fail_artifact":
             self.failed.append(request["artifact_id"])
             return {}
-        if method == "artifact_status":
-            return {"state": "COMPLETED"}
         raise AssertionError(method)
 
 
@@ -225,7 +228,6 @@ def test_artifact_id_is_immediate_and_submit_waits_for_queries(tmp_path):
             not path.exists() for path in healthz.stage_paths
             if "dldd-healthz-" in str(path)
         )
-        assert client.artifact_status(reference.artifact_id) == "COMPLETED"
     finally:
         release.set()
         client.shutdown()
@@ -294,8 +296,6 @@ def test_dldd_manifest_packages_through_host_healthz(tmp_path):
         if method == "fail_artifact":
             store.fail(request["artifact_id"])
             return {}
-        if method == "artifact_status":
-            return {"state": store.status(request["artifact_id"])}
         raise AssertionError(method)
 
     client = HostHealthzArtifactClient(
@@ -313,6 +313,76 @@ def test_dldd_manifest_packages_through_host_healthz(tmp_path):
             assert archive.extractfile(
                 "logs/" + str(configured_log).lstrip("/")
             ).read() == b"log data"
+    finally:
+        client.shutdown()
+
+
+@pytest.mark.parametrize("limit", ["count", "manifest", "metadata", "compressed"])
+def test_partial_dldd_archive_respects_healthz_request_limits(tmp_path, monkeypatch, limit):
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    monkeypatch.setenv("RUNTIME_DIRECTORY", str(runtime))
+    store = HealthzArtifacts(tmp_path / "healthz")
+    queries_run = []
+    metadata = {"rule": "TEST"}
+    queries = ({"type": "vendor"},)
+    logs = ()
+    if limit == "count":
+        metadata["action_outputs"] = ({"index": 0, "stdout": "action data"},)
+        queries *= MAX_PATHS + 1
+    elif limit == "manifest":
+        log_dir = tmp_path / ("a" * 140) / ("b" * 140)
+        log_dir.mkdir(parents=True)
+        for index in range(MAX_PATHS - 10):
+            (log_dir / ("c" * 80 + str(index))).write_text("log")
+        logs = (str(log_dir.resolve() / "*"),)
+    elif limit == "metadata":
+        metadata["oversized"] = "\N{SNOWMAN}" * MAX_REQUEST_BYTES
+    else:
+        log = tmp_path / "incompressible.log"
+        remaining = MAX_ARTIFACT_BYTES - 256
+        with log.open("wb") as output:
+            while remaining:
+                chunk = os.urandom(min(remaining, 1024 * 1024))
+                output.write(chunk)
+                remaining -= len(chunk)
+        logs = (str(log),)
+
+    def call(method, request):
+        if method == "reserve_artifact":
+            return store.reserve()
+        if method == "fail_artifact":
+            store.fail(request["artifact_id"])
+            return {}
+        assert method == "submit_artifact"
+        assert len(json.dumps(request, separators=(",", ":")).encode("utf-8")) <= MAX_REQUEST_BYTES
+        assert all(Path(item["path"]).is_relative_to(runtime.resolve()) for item in request["paths"])
+        return store.submit(request["artifact_id"], request["paths"], request["metadata"])
+
+    def run_query(query):
+        queries_run.append(query)
+        return "query data"
+
+    client = HostHealthzArtifactClient(query_runner=run_query, healthz_call=call)
+    try:
+        reference = client.request(metadata, logs, queries)
+        client._jobs.join()
+        assert store.status(reference.artifact_id) == "COMPLETED"
+        assert list(runtime.iterdir()) == []
+        with tarfile.open(reference.location, "r:gz") as archive:
+            assert json.load(archive.extractfile("metadata.json")) == {
+                "collection_truncated": True, "rule": "TEST",
+            }
+            assert archive.extractfile("queries/000.txt").read() == b"query data"
+            num_paths = len(archive.getmembers()) - 1
+            if limit == "count":
+                assert num_paths == MAX_PATHS
+                assert len(queries_run) == MAX_PATHS - 2
+                assert archive.extractfile("actions/000/stdout.txt").read() == b"action data"
+            elif limit == "manifest":
+                assert 1 < num_paths < MAX_PATHS
+            else:
+                assert num_paths == len(queries_run) == 1
     finally:
         client.shutdown()
 

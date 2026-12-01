@@ -422,7 +422,7 @@ class PrimaryOrchestrator:
     def _retire_absent_dse_fault(
         self,
         identity: Tuple[int, str],
-        event: DSEExpansionEvent,
+        event: Optional[DSEExpansionEvent] = None,
     ) -> bool:
         """Retain and clear a fault only after DSE proves its instance is gone."""
 
@@ -437,7 +437,9 @@ class PrimaryOrchestrator:
             return False
 
         # Retire only after every key for the expanded identity is gone.
-        removed_keys = frozenset(event.removed_keys)
+        removed_keys = (
+            frozenset(event.removed_keys) if event is not None else frozenset()
+        )
         if any(
             key not in removed_keys
             and item.rule_id == rule_id
@@ -447,6 +449,7 @@ class PrimaryOrchestrator:
         ):
             return False
         if identity in self.pending or identity in self.reconciliation:
+            self._dse_retirement_candidates.add(identity)
             return False
 
         record = self.faults.get(identity)
@@ -473,7 +476,7 @@ class PrimaryOrchestrator:
         symptom = (
             record.symptom
             if record is not None
-            else event.signature.metadata.symptom
+            else self.dynamic_signatures[rule_id].metadata.symptom
         )
         winner = self.arbiter.retire(rule_id, component_name, symptom)
         self.pending_dynamic_faults.pop(identity, None)
@@ -481,6 +484,13 @@ class PrimaryOrchestrator:
         self.uncertain_faults.discard(identity)
         self._dse_retirement_candidates.discard(identity)
         if record is None:
+            return True
+        was_inactive = record.status == "INACTIVE"
+        if (
+            was_inactive
+            and record.inactive_deadline is not None
+            and record.inactive_deadline <= self.wall_clock()
+        ):
             return True
 
         reason = bound_diagnostic(
@@ -491,8 +501,9 @@ class PrimaryOrchestrator:
         )
         record.status = "INACTIVE"
         record.reason = reason
+        observed_at = event.observed_at if event is not None else self.wall_clock()
         record.inactive_deadline = (
-            event.observed_at + self.config.inactive_fault_retention_period
+            observed_at + self.config.inactive_fault_retention_period
         )
         record.repair_actions = ()
         record.stale_source = False
@@ -516,12 +527,16 @@ class PrimaryOrchestrator:
                 self._publish_fault_record(
                     alternate,
                     refresh_remote_window=True,
-                    observation_time=event.observed_at,
+                    observation_time=observed_at,
                 )
             else:
-                self._publish_fault_record(record, observation_time=event.observed_at)
+                self._publish_fault_record(
+                    record, observation_time=observed_at, refresh_only=was_inactive
+                )
         elif owner == rule_id:
-            self._publish_fault_record(record, observation_time=event.observed_at)
+            self._publish_fault_record(
+                record, observation_time=observed_at, refresh_only=was_inactive
+            )
 
         return True
 
@@ -1273,6 +1288,14 @@ class PrimaryOrchestrator:
                 timeout_reason="{}_timed_out".format(reconciliation.reason),
                 complete=self._complete_reconciliation,
             )
+
+        # A disappearance may be reported just once while primary work owns it.
+        for identity in sorted(
+            self._dse_retirement_candidates
+            - self.pending.keys()
+            - self.reconciliation.keys()
+        ):
+            self._retire_absent_dse_fault(identity)
 
         for identity, deadline in list(self.next_active_recheck.items()):
             if now < deadline or identity in self.pending or identity in self.reconciliation:

@@ -14,6 +14,8 @@ from dataclasses import dataclass
 from queue import Full, Queue
 from typing import Any, Callable, Iterable, Mapping, Optional
 
+from host_modules.healthz_artifacts import MAX_ARTIFACT_BYTES, MAX_PATHS, MAX_REQUEST_BYTES
+
 from .bounded_calls import BoundedCallGate, start_daemon_workers
 from .command_execution import DEFAULT_MAX_OUTPUT_BYTES, run_checked_shell_free
 from .models import Operation
@@ -27,8 +29,12 @@ DEFAULT_ARTIFACT_DIRECTORY = "/var/lib/sonic/dldd/artifacts"
 DEFAULT_QUERY_TIMEOUT = 30.0
 _HEALTHZ_BUS = "org.SONiC.HostService.healthz"
 _HEALTHZ_PATH = "/org/SONiC/HostService/healthz"
-_MAX_PATHS = 128
-_MAX_REQUEST_BYTES = 64 * 1024
+# Allow 4 KiB per member for tar headers and alignment, plus tar/gzip overhead.
+_ARCHIVE_FORMAT_HEADROOM = (MAX_PATHS + 1) * 4096 + 64 * 1024
+
+
+def _request_json(request):
+    return json.dumps(request, separators=(",", ":"))
 
 
 @dataclass(frozen=True)
@@ -38,15 +44,6 @@ class ArtifactReference:
     artifact_id: str
     requested_at: float
     location: str
-
-    def as_payload(self) -> Mapping[str, Any]:
-        return floor_timestamp_fields(
-            {
-                "artifact_id": self.artifact_id,
-                "requested_at": self.requested_at,
-                "location": self.location,
-            }
-        )
 
 
 class HealthzArtifactClient:
@@ -60,11 +57,6 @@ class HealthzArtifactClient:
 
         raise NotImplementedError
 
-    def artifact_status(self, artifact_id: str) -> Optional[str]:
-        """Return Healthz availability, or None if this client cannot check."""
-
-        return None
-
     def shutdown(self, wait: bool = True) -> None:
         """Release worker resources owned by the artifact implementation."""
 
@@ -77,11 +69,13 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
         query_runner: Optional[Callable[[Mapping[str, Any]], Any]] = None,
         max_workers: int = 2,
         max_jobs: int = 20,
-        max_artifact_bytes: int = 50 * 1024 * 1024,
+        max_artifact_bytes: int = MAX_ARTIFACT_BYTES,
         healthz_call: Optional[Callable[[str, Mapping[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.query_runner = query_runner or self._run_query
-        self.max_artifact_bytes = max(1024, max_artifact_bytes)
+        self.max_artifact_bytes = min(
+            MAX_ARTIFACT_BYTES - _ARCHIVE_FORMAT_HEADROOM, max(1024, max_artifact_bytes)
+        )
         self._call = healthz_call or self._dbus_call
         self._jobs: Queue = Queue(maxsize=max(1, max_jobs))
         self._query_gate = BoundedCallGate(max_workers, "dldd-artifact-query")
@@ -94,8 +88,8 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
         # Reserve runs on the DLDD thread; submit runs on a collection worker.
         import dbus
 
-        raw = json.dumps(request, separators=(",", ":"))
-        if len(raw.encode("utf-8")) > _MAX_REQUEST_BYTES:
+        raw = _request_json(request)
+        if len(raw.encode("utf-8")) > MAX_REQUEST_BYTES:
             raise ValueError("Healthz artifact request is too large")
         endpoint = dbus.SystemBus().get_object(_HEALTHZ_BUS, _HEALTHZ_PATH)
         code, payload = getattr(endpoint, method)(
@@ -135,13 +129,6 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
                 raise
         return reference
 
-    def artifact_status(self, artifact_id: str) -> Optional[str]:
-        result = self._call("artifact_status", {"artifact_id": artifact_id})
-        state = result.get("state")
-        if state not in ("PENDING", "COMPLETED", "MISSING"):
-            raise ValueError("Healthz returned an invalid artifact state")
-        return state
-
     def fail_artifact(self, artifact_id: str) -> None:
         self._call("fail_artifact", {"artifact_id": artifact_id})
 
@@ -165,20 +152,50 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
 
     def _collect(self, artifact_id, metadata, logs, queries) -> None:
         action_outputs = tuple(metadata.pop("action_outputs", ()))
-        metadata = floor_timestamp_fields(metadata)
+        # Reserve room for the omission marker before admitting any members.
+        archive_metadata = {"collection_truncated": True}
         paths = []
-        size = len(json.dumps(metadata, sort_keys=True).encode("utf-8"))
-        with tempfile.TemporaryDirectory(prefix="dldd-healthz-") as stage:
+        request = {"artifact_id": artifact_id, "metadata": archive_metadata, "paths": paths}
+        truncated = False
+        for key, value in floor_timestamp_fields(metadata).items():
+            if key == "collection_truncated":
+                continue
+            archive_metadata[key] = value
+            if (len(_request_json(request).encode("utf-8")) > MAX_REQUEST_BYTES
+                    or len(json.dumps(archive_metadata, sort_keys=True).encode("utf-8"))
+                    > self.max_artifact_bytes):
+                del archive_metadata[key]
+                truncated = True
+        size = len(json.dumps(archive_metadata, sort_keys=True).encode("utf-8"))
+        request_bytes = len(_request_json(request).encode("utf-8"))
+        runtime_directory = os.environ.get("RUNTIME_DIRECTORY") or None
+        with tempfile.TemporaryDirectory(prefix="dldd-healthz-", dir=runtime_directory) as stage:
             stage = os.path.realpath(stage)
-            def add_data(name, data):
-                nonlocal size
-                if not data or size + len(data) > self.max_artifact_bytes:
+
+            def admit(name):
+                nonlocal truncated
+                item = {"path": os.path.join(stage, name), "name": name}
+                # The request already includes the list brackets. Later items need a comma.
+                item_bytes = len(_request_json(item).encode("utf-8")) + bool(paths)
+                if (len(paths) >= MAX_PATHS or request_bytes + item_bytes > MAX_REQUEST_BYTES
+                        or size >= self.max_artifact_bytes):
+                    truncated = True
+                    return None
+                return item, item_bytes
+
+            def add_data(admission, data):
+                nonlocal size, request_bytes, truncated
+                if size + len(data) > self.max_artifact_bytes:
+                    truncated = True
                     return
-                path = os.path.join(stage, name)
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "wb") as stream:
+                if not data:
+                    return
+                item, item_bytes = admission
+                os.makedirs(os.path.dirname(item["path"]), exist_ok=True)
+                with open(item["path"], "wb") as stream:
                     stream.write(data)
-                paths.append({"path": path, "name": name})
+                paths.append(item)
+                request_bytes += item_bytes
                 size += len(data)
 
             for index, output in enumerate(action_outputs):
@@ -189,29 +206,42 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
                     if key not in ("stdout", "stderr", "result")
                     and value not in (None, "", [], ())
                 }
-                add_data(prefix + "/metadata.json", json.dumps(
-                    summary, sort_keys=True, indent=2
-                ).encode())
+                admission = admit(prefix + "/metadata.json")
+                if admission is None:
+                    break
+                add_data(admission, json.dumps(summary, sort_keys=True, indent=2).encode())
                 for field in ("stdout", "stderr", "result"):
-                    add_data(
-                        prefix + "/" + field + ".txt",
-                        str(output.get(field, "")).encode("utf-8", "replace"),
-                    )
+                    data = str(output.get(field, "")).encode("utf-8", "replace")
+                    if data:
+                        admission = admit(prefix + "/" + field + ".txt")
+                        if admission is not None:
+                            add_data(admission, data)
 
             for index, query in enumerate(queries):
+                admission = admit("queries/{:03d}.txt".format(index))
+                if admission is None:
+                    break
                 output = self._run_bounded_query(query)
                 data = output if isinstance(output, bytes) else str(output).encode(
                     "utf-8", "replace"
                 )
-                data = data[:int(query.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES))]
-                add_data("queries/{:03d}.txt".format(index), data)
+                limit = int(query.get("max_output_bytes", DEFAULT_MAX_OUTPUT_BYTES))
+                if len(data) > limit:
+                    truncated = True
+                add_data(admission, data[:limit])
 
-            for path in self._resolve_logs(logs):
-                if len(paths) >= _MAX_PATHS:
+            for index, path in enumerate(self._resolve_logs(logs)):
+                if index == MAX_PATHS or len(paths) >= MAX_PATHS or size >= self.max_artifact_bytes:
+                    truncated = True
                     break
                 name = "logs/" + path.lstrip(os.path.sep)
                 if len(name) > 512 or "\\" in name:
+                    truncated = True
                     continue
+                admission = admit(name)
+                if admission is None:
+                    continue
+                item, item_bytes = admission
                 try:
                     source = os.fdopen(os.open(
                         path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -220,10 +250,12 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
                     continue
                 with source:
                     info = os.fstat(source.fileno())
-                    if (not stat.S_ISREG(info.st_mode) or info.st_size <= 0
-                            or size + info.st_size > self.max_artifact_bytes):
+                    if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:
                         continue
-                    staged = os.path.join(stage, name)
+                    if size + info.st_size > self.max_artifact_bytes:
+                        truncated = True
+                        continue
+                    staged = item["path"]
                     os.makedirs(os.path.dirname(staged), exist_ok=True)
                     remaining = info.st_size
                     with open(staged, "wb") as target:
@@ -236,20 +268,16 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
                     if remaining == info.st_size:
                         os.unlink(staged)
                         continue
-                    paths.append({"path": staged, "name": name})
+                    paths.append(item)
+                    request_bytes += item_bytes
                     size += info.st_size - remaining
-            if len(paths) > _MAX_PATHS:
-                raise RuntimeError("too many DLDD artifact files")
-            self._call("submit_artifact", {
-                "artifact_id": artifact_id,
-                "metadata": metadata,
-                "paths": paths,
-            })
+            if not truncated:
+                del archive_metadata["collection_truncated"]
+            self._call("submit_artifact", request)
 
     @staticmethod
     def _resolve_logs(patterns: Iterable[str]):
         seen = set()
-        count = 0
         for pattern in patterns:
             for match in glob.iglob(pattern):
                 path = os.path.abspath(match)
@@ -262,9 +290,6 @@ class HostHealthzArtifactClient(HealthzArtifactClient):
                 except OSError:
                     continue
                 yield path
-                count += 1
-                if count >= _MAX_PATHS:
-                    return
 
     def _run_bounded_query(self, query: Mapping[str, Any]) -> Any:
         timeout = query.get("timeout")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple, get_args
 
@@ -24,13 +24,27 @@ class ContractRegistryError(RuntimeError):
 @dataclass(frozen=True)
 class RuleContract:
     version: str
-    envelope: TypeAdapter
-    signature: TypeAdapter
-    document: TypeAdapter
     envelope_model: type[BaseModel]
     signature_model: type[BaseModel]
     document_model: type[BaseModel]
     to_domain: Callable[..., Any]
+    envelope: TypeAdapter = field(init=False)
+    signature: TypeAdapter = field(init=False)
+    document: TypeAdapter = field(init=False)
+
+    def __post_init__(self) -> None:
+        for name, model in (
+            ("envelope", self.envelope_model),
+            ("signature", self.signature_model),
+            ("document", self.document_model),
+        ):
+            if not isinstance(model, type) or not issubclass(model, BaseModel):
+                raise ContractRegistryError(
+                    "DLDD contract {} has invalid {} model".format(
+                        self.version, name
+                    )
+                )
+            object.__setattr__(self, name, TypeAdapter(model))
 
     # Explicit aliases keep registry call sites self-documenting.
     @property
@@ -98,28 +112,6 @@ class ContractRegistry:
                         key, envelope_declared
                     )
                 )
-            bindings = (
-                ("envelope", contract.envelope, contract.envelope_model),
-                ("signature", contract.signature, contract.signature_model),
-                ("document", contract.document, contract.document_model),
-            )
-            for name, adapter, model in bindings:
-                if (
-                    not isinstance(adapter, TypeAdapter)
-                    or not isinstance(model, type)
-                    or not issubclass(model, BaseModel)
-                ):
-                    raise ContractRegistryError(
-                        "DLDD contract {} has invalid {} adapter/model binding".format(
-                            key, name
-                        )
-                    )
-                if adapter.core_schema != TypeAdapter(model).core_schema:
-                    raise ContractRegistryError(
-                        "DLDD contract {} {} adapter does not match its model".format(
-                            key, name
-                        )
-                    )
             if not callable(contract.to_domain):
                 raise ContractRegistryError(
                     "DLDD contract {} has no DTO-to-domain converter".format(key)
@@ -147,9 +139,6 @@ class ContractRegistry:
 
 _V001_CONTRACT = RuleContract(
     version=SCHEMA_VERSION,
-    envelope=TypeAdapter(EnvelopeV001),
-    signature=TypeAdapter(SignatureWrapperV001),
-    document=TypeAdapter(RulesDocumentV001),
     envelope_model=EnvelopeV001,
     signature_model=SignatureWrapperV001,
     document_model=RulesDocumentV001,

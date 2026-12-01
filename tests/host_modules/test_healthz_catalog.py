@@ -91,9 +91,7 @@ def test_events_overlap_ack_and_restart(tmp_path):
     assert reopened.get_checkpoint() == "103-0"
     assert reopened.get_latest("PSU0") == recovery
     assert reopened.acknowledge("PSU0", first["id"])["artifact_id"] == first["id"]
-    assert not reopened.apply_transition(
-        "104-0", {**last_transition, "replay": "1"}
-    )
+    assert not reopened.apply_transition("104-0", last_transition)
     assert reopened.get_checkpoint() == "104-0"
     assert len(reopened.list_events("PSU0", include_acknowledged=True)) == 3
     reopened.close()
@@ -109,7 +107,7 @@ def test_inactive_only_recovery_uses_new_archive_id(tmp_path):
     assert event["status"] == "HEALTHY"
     assert catalog.get_aggregate("PSU0")["unhealthy_count"] == 0
     assert catalog.get_aggregate("PSU0")["last_unhealthy"] == 98000000000
-    assert not catalog.apply_transition("101-0", {**row, "replay": "1"})
+    assert not catalog.apply_transition("101-0", row)
     assert len(catalog.list_events()) == 1
     catalog.close()
 
@@ -121,7 +119,7 @@ def test_duplicate_transition_id_does_not_change_aggregate(tmp_path):
     aggregate = catalog.get_aggregate("PSU0")
     events = catalog.list_events("PSU0")
     assert not catalog.apply_transition(
-        "101-0", {**row, "last_unhealthy_at": "98", "replay": "1"}
+        "101-0", {**row, "last_unhealthy_at": "98"}
     )
     assert catalog.get_aggregate("PSU0") == aggregate
     assert catalog.list_aggregates() == [aggregate]  # Projection source is unchanged.
@@ -184,6 +182,36 @@ def test_transition_without_event_is_deduplicated_after_reopen(tmp_path):
     assert aggregate is not None
     assert aggregate["status"] == "UNHEALTHY"
     assert aggregate["unhealthy_count"] == 1
+    catalog.close()
+
+
+def test_reclaims_history_and_resumes_at_sqlite_page_limit(tmp_path):
+    path = tmp_path / "catalog.sqlite3"
+    catalog = HealthzCatalog(path)
+    max_pages = catalog._db.execute("PRAGMA max_page_count=45").fetchone()[0]
+    active = transition(symptom="fan")
+    assert catalog.apply_transition("1-0", active)
+    for index in range(2, 122):
+        row = transition(
+            active=index % 2 == 0, observed_at=index,
+            transition_id=f"{'x' * 1000}-{index}", component_type="T" * 1000,
+            symptom="s" * 900,
+        )
+        assert catalog.apply_transition(f"{index}-0", row)
+
+    assert catalog._db.execute("PRAGMA page_count").fetchone()[0] == max_pages
+    assert catalog._db.execute("SELECT MIN(seq) FROM transition_history").fetchone()[0] > 1
+    assert len(catalog.list_events(include_acknowledged=True)) < 60
+    assert catalog.get_gap() is None
+    catalog.close()
+
+    catalog = HealthzCatalog(path)
+    assert catalog.get_checkpoint() == "121-0"
+    assert catalog.get_aggregate("PSU0")["status"] == "UNHEALTHY"
+    assert not catalog.apply_transition("122-0", active)
+    assert catalog.apply_transition("123-0", transition(symptom="fan", active=False))
+    assert catalog.get_aggregate("PSU0")["status"] == "HEALTHY"
+    assert catalog.get_checkpoint() == "123-0"
     catalog.close()
 
 
@@ -312,7 +340,7 @@ def test_overlapping_recovery_does_not_readvertise_old_archive(tmp_path):
     catalog.close()
 
 
-def test_replay_after_event_pruning_does_not_duplicate_archive(tmp_path):
+def test_retry_after_event_pruning_does_not_duplicate_archive(tmp_path):
     catalog = HealthzCatalog(tmp_path / "catalog.sqlite3", max_events=1)
     row = transition(artifact_id="dldd-original.tar.gz")
     catalog.apply_transition("100-0", row)
@@ -320,7 +348,7 @@ def test_replay_after_event_pruning_does_not_duplicate_archive(tmp_path):
         "101-0", transition(component="PSU1", observed_at=101)
     )
     assert catalog.get_latest("PSU0") is None
-    assert not catalog.apply_transition("102-0", {**row, "replay": "1"})
+    assert not catalog.apply_transition("102-0", row)
     assert catalog.get_latest("PSU0") is None
     assert catalog.get_checkpoint() == "102-0"
     catalog.apply_transition("103-0", transition(active=False, observed_at=103))
@@ -342,7 +370,7 @@ def test_inactive_source_id_survives_retention_deadline_grace(tmp_path):
         catalog.apply_transition(
             "101-0", transition(component="PSU1", observed_at=now + 10)
         )
-        assert not catalog.apply_transition("102-0", {**row, "replay": "1"})
+        assert not catalog.apply_transition("102-0", row)
     assert catalog._db.execute(
         "SELECT 1 FROM sources WHERE source_key=?", (row["source_key"],)
     ).fetchone()
@@ -473,11 +501,8 @@ def test_migrates_legacy_membership_without_losing_acknowledgement(tmp_path):
     catalog = HealthzCatalog(path)
     assert catalog.get_gap() == gap
     assert catalog.get_checkpoint() is None
-    assert catalog.apply_transition(
-        "200-0", transition(artifact_id="dldd-one.tar.gz", replay="1")
-    )
-    # A migrated source seeds the new producer transition ID without making a
-    # second event.  Its retained event and acknowledgement survive intact.
+    # A real clear applies to the migrated active source and keeps the
+    # acknowledged legacy event readable under its original ID.
     event = catalog.get_latest("PSU0")
     assert event is not None
     assert event["id"] == "dldd-one.tar.gz"
@@ -486,14 +511,17 @@ def test_migrates_legacy_membership_without_losing_acknowledgement(tmp_path):
     aggregate = catalog.get_aggregate("PSU0")
     assert aggregate is not None
     assert aggregate["unhealthy_count"] == 1
+    assert aggregate["status"] == "UNHEALTHY"
+    assert catalog.apply_transition("200-0", transition(active=False))
+    assert catalog.get_aggregate("PSU0")["status"] == "HEALTHY"
+    assert catalog.get_aggregate("PSU0")["unhealthy_count"] == 1
     assert catalog.get_checkpoint() == "200-0"
     catalog.close()
     reopened = HealthzCatalog(path)
     assert reopened.get_gap() == gap
     assert reopened.get_checkpoint() == "200-0"
-    event = reopened.get_latest("PSU0")
-    assert event is not None
-    assert event["acknowledged"]
+    assert reopened.get_latest("PSU0")["status"] == "HEALTHY"
+    assert reopened.acknowledge("PSU0", event["id"]) == event
     reopened.close()
 
 

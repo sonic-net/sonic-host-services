@@ -1,7 +1,7 @@
 # DLDD implementation decisions
 
-This file records choices left open by the Device Local Diagnosis HLDs.  It is
-not a replacement for either HLD; where the HLD is explicit, the HLD wins.
+This file records implementation decisions. The SONiC HLDs define the [DLDD
+design][dldd-hld], [vendor rules schema][rules-hld], and [Healthz design][healthz-hld].
 
 For Healthz ownership, the DLDD artifact flow and the upstream RPC contract, see
 the [Healthz overview](healthz-overview.md).
@@ -140,31 +140,11 @@ the [Healthz overview](healthz-overview.md).
 - Log-only rules reserve a Healthz artifact ID only for the selected fault
   immediately before publication, then collect and submit files asynchronously;
   they do not invent a local-action wait/recheck phase.
-- DLDD uses the host Healthz artifact boundary. The default
-  `HostHealthzArtifactClient` reserves a stable `healthz-<32 lowercase hex>.tar.gz`
-  ID before fault publication, runs DLDD rule-specific queries and custom
-  logging, stages bounded query, action, and selected log files in a private
-  temporary directory, then sends only concrete absolute paths and
-  archive-relative names through
-  `submit_artifact`. Host Healthz synchronously packages and retains the new
-  archive under `/var/lib/sonic/healthz/artifacts/`; DLDD removes its staging
-  after submission. A trusted `sonic_platform.dldd.create_artifact_client`
-  remains a compatibility factory for query/staging behavior, but new Healthz
-  archive packaging, storage, and retention belong to the host service.
-- Healthz owns archive admission and final publication: at most 128 paths,
-  64 KiB request JSON, 50 MiB input/archive, and 20 completed/pending items.
-  It publishes a mode-0600 archive through atomic no-clobber `os.link`, then
-  removes the staged file. Unfinished pending markers expire after 24 hours.
-  DLDD calls `fail_artifact` on known collection failure. Host Healthz expires
-  orphaned pending reservations; DLDD does not poll them after restart or own
-  a second archive-retention policy. Failed reservation does not block fault
-  publication; the fault has no archive ID and reports the request error.
-- gNOI resolves new Healthz IDs under the host Healthz archive tree and old
-  `dldd-<32 lowercase hex>.tar.gz` IDs under `/var/lib/sonic/dldd/artifacts/`
-  for read compatibility. The contained resolver rejects traversal/symlinks;
-  legacy absolute debug-artifact paths remain confined to `/tmp/dump`.
-- Each archive carries structured request metadata including the request
-  timestamp, rule identity, symptom, and full component type/name context.
+- DLDD collects query output, action output, and selected logs. Host Healthz
+  owns archive packaging, storage, and retention. See the [artifact and
+  retention contract][healthz-artifacts] and [vendor hook API](dldd-vendor-hooks.md).
+- DLDD supplies structured archive request metadata including the request
+  timestamp, rule identity, symptom, and component type and name.
 - Completed action output uses `actions/NNN/metadata.json` and the present
   `stdout.txt`, `stderr.txt`, and `result.txt` entries. Existing actions that
   return `None` remain valid and add no output entry.
@@ -175,9 +155,8 @@ the [Healthz overview](healthz-overview.md).
   names before packaging. Directories are not
   recursively archived. Bounds apply to both
   collected input bytes and the final archive.
-- Declared vendor/DSE query timeouts run through bounded daemon-call slots,
-  matching local-action timeout containment. Queries with no declared timeout
-  remain vendor-owned, as required by the schema contract.
+- The rules schema HLD defines the [artifact query timeout and runtime
+  default][query-timeout].
 - CLI sources/actions/queries use argv and `shell=False`.  Direct monitoring
   I2C operations are read-only; writes require an explicit local action or
   registered vendor hook.
@@ -186,33 +165,8 @@ the [Healthz overview](healthz-overview.md).
 
 ## SONiC integration
 
-- The packaged DLDD unit accounts CPU, memory, and tasks and sets an aggregate
-  `CPUQuota=100%`, `CPUWeight=10`, `MemoryHigh=256M`, `MemoryMax=1G`,
-  `MemorySwapMax=0`, `TasksMax=128`, and per-process `LimitNOFILE=1024`.
-  Affinity is not pinned; platform overrides use normal systemd drop-ins.
-  The resource profile must be qualified with the target workload.
-- `OOMPolicy=kill` groups cgroup OOM cleanup. `KillMode=control-group`,
-  `TimeoutStopSec=30`, and `SendSIGKILL=yes` bound cleanup of killable unit
-  processes. `FailureAction=none` and `StartLimitAction=none` prevent these unit
-  actions from requesting host-wide recovery. FEATURE restart policy remains
-  authoritative. These controls do not undo hardware side effects, cancel an
-  in-process hook thread, impose per-command process-tree cleanup, or provide
-  a watchdog/security sandbox. Core storage follows the host's existing policy.
-- DLDD scans `FAULT_INFO` for its own fault lifecycle and publishes
-  producer-neutral `HEALTHZ_TRANSITIONS` records. A transition record (no
-  `kind` field) has a per-publication UUID `transition_id` stored in the
-  stream and host Healthz catalog, not in `FAULT_INFO`. DLDD does not replay
-  Healthz transitions from retained fault rows after restart. A
-  confirmed active sample that advances `last_detection_time` emits
-  `kind=observation` so generic Healthz can advance `last-unhealthy` without a
-  new event or count. Host Healthz consumes the generic stream and does not
-  parse DLDD fault rows. The old `DLDD_FAULT_TRANSITIONS` unconsumed tail is
-  not replayed during migration; Healthz records a conservative history gap.
-  Redis `WATCH/MULTI/EXEC` validates watched row/stream types and complete-batch
-  stream-ID capacity before mutation. Expiry/contention retries and maxmemory
-  rejection preserve row/stream atomic visibility under stable command
-  permissions. Concurrent administrative command-ACL changes during `EXEC`
-  and crash/power-loss durability remain outside that verified boundary.
+- The DLDD HLD defines the packaged [resource budgets][resource-budgets] and
+  [service failure handling, including the systemd watchdog][watchdog].
 - `dldd.service` is a static FEATURE-managed unit.  It binds to `sonic.target`,
   requires database/config setup for startup, and has no gNMI/gNOI lifecycle
   dependency.  Runtime Redis failures degrade local publication but are handled
@@ -227,21 +181,18 @@ the [Healthz overview](healthz-overview.md).
 - OpenConfig remediation indices are zero-based list positions.  Only identities
   present in the upstream Healthz fault model are translated.  DLDD-only fields
   remain in `FAULT_INFO` and are not forced into unrelated OpenConfig leaves.
-- gNOI File write access is extended only to the exact stable-inbox filename,
-  and only `File.Put` may publish it. `TransferToRemote` and `Remove` reject the
-  inbox target so every remote update uses the same bounded, hash-verified,
-  mode-restricted, same-directory atomic replacement. The gNMI container
-  receives a writable bind for the inbox directory only; watcher state is stored
-  under the daemon-owned rules directory so watcher bookkeeping, promoted
-  generations, and artifacts remain outside that writable boundary.
 - gNOI File remains registered only when the gNMI deployment is write-enabled.
-  Read-only deployments can still run packaged and locally provisioned rules.
-- Optional scalar `healthz_artifact_id` is deliberate non-native `FAULT_INFO`
-  metadata. No Healthz transition ID or replay marker is stored in the row.
-  Standard Healthz Get/List also discover the retained event and advertise
-  its archive only when the final regular file exists; Artifact streams it by ID. A
-  retained recovery row carrying an earlier archive does not advertise that
-  archive twice.
+  Both deployment modes support packaged and locally provisioned rules. See the
+  [local and remote rules delivery procedures][rules-delivery].
 - `FAULT_INFO` logical updates use transactional `HSET` plus targeted `HDEL`
   and TTL changes, never `DEL` plus recreate.  Redis `expired` notifications are
   treated as deletes so inactive-retention expiry reaches ON_CHANGE clients.
+
+[dldd-hld]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/device_local_diagnosis/device-local-diagnosis-daemon.md
+[rules-hld]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/device_local_diagnosis/vendor-rules-schema-hld.md
+[healthz-hld]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/mgmt/gnmi/gnoi_healthz_hld.md
+[healthz-artifacts]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/mgmt/gnmi/gnoi_healthz_hld.md#event-ids-artifacts-and-retention
+[query-timeout]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/device_local_diagnosis/vendor-rules-schema-hld.md#local-action-and-query-validation-model
+[resource-budgets]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/device_local_diagnosis/device-local-diagnosis-daemon.md#resource-budgets
+[watchdog]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/device_local_diagnosis/device-local-diagnosis-daemon.md#service-failure-containment-and-recovery
+[rules-delivery]: https://github.com/gregoryboudreau/SONiC/blob/grboudre/dldd-hld/doc/device_local_diagnosis/device-local-diagnosis-daemon.md#rule-update-atomicity-and-complete-file-detection

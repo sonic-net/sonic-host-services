@@ -29,6 +29,7 @@ from .lifecycle import (
     NoRulesAvailable,
     RuleGenerationManager,
     RulePaths,
+    RulesActivationRejected,
 )
 from .monitor import AsyncCollectionPool, MonitorThread
 from .orchestrator import PrimaryOrchestrator
@@ -321,7 +322,7 @@ class DLDDService:
     def _fail_start(self, reason: str) -> None:
         """Record and publish one fatal startup outcome."""
 
-        self.fatal_reason = str(reason)
+        self.fatal_reason = bound_diagnostic(str(reason), 4096)
         if self.activation is not None:
             self.startup_broken = tuple(self.activation.broken_rules)
         self._publish_status()
@@ -380,6 +381,11 @@ class DLDDService:
             LOGGER.info("no DLDD rules source is present; stopping cleanly")
             self._exit_status = NOT_CONFIGURED_EXIT_STATUS
             self.stop_event.set()
+            return
+        except RulesActivationRejected as error:
+            LOGGER.warning("DLDD activation failed: %s", error)
+            self.startup_broken = error.broken_rules
+            self._fail_start(str(error))
             return
         except Exception as error:
             LOGGER.exception("DLDD activation failed")
@@ -680,6 +686,7 @@ class DLDDService:
                 "",
                 "",
                 "",
+                broken_rules=_operator_status_records(self.startup_broken),
                 reason=self.fatal_reason or "no active rules generation",
             )
         if self.fatal_reason:

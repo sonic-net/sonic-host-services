@@ -15,6 +15,8 @@ from dldd.preflight import (
     ActivationPreflightResult,
     validation_with_preflight_failures,
 )
+from dldd.validation import load_rules
+from tests.dldd_fakes import load_valid_rules_document
 
 
 def _validation(materialized):
@@ -187,6 +189,50 @@ def test_clear_state_stops_and_restarts_an_active_service(monkeypatch):
         "include_faults": False,
         "include_artifacts": False,
     }
+
+
+def test_validation_cli_file_argument_requires_a_file(tmp_path, capsys):
+    source = json.dumps(load_valid_rules_document())
+    assert load_rules(source, materialize=False).file_valid
+
+    for filename in (source, str(tmp_path / "missing.yaml"), str(tmp_path)):
+        assert dldd_cli.main([
+            "validate-rules", "--file", filename, "--mode", "static-schema", "--json"
+        ]) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["file_level_result"] == "FAILED"
+        assert payload["file_errors"][0]["message"] == "unable to read rules source"
+
+
+@pytest.mark.parametrize("version", (
+    "RAW_VERSION" + "\x1b[41m" * 4096,
+    {"RAW_VERSION": "invalid"},
+))
+def test_validation_cli_does_not_publish_unrecognized_version(
+    tmp_path, capsys, version
+):
+    path = tmp_path / "rules.json"
+    path.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
+    command = ["validate-rules", "--file", str(path), "--mode", "static-schema"]
+
+    assert dldd_cli.main(command + ["--json"]) == 1
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    assert payload["schema_version"] is None
+    expected = (
+        "unsupported_schema_version"
+        if isinstance(version, str)
+        else "missing_schema_version"
+    )
+    assert payload["file_errors"][0]["code"] == expected
+    assert "RAW_VERSION" not in output
+    assert len(output) < 1024
+
+    assert dldd_cli.main(command) == 1
+    output = capsys.readouterr().out
+    assert "Schema version: unknown" in output
+    assert "RAW_VERSION" not in output
+    assert len(output) < 1024
 
 
 @pytest.mark.parametrize(

@@ -12,7 +12,7 @@ from dldd.lifecycle import (
     RulePaths,
     sha256_file,
 )
-from dldd.watcher import RulesWatcher
+from dldd.watcher import RESTART_RETRY_SECONDS, RulesWatcher
 
 
 def paths(tmp_path):
@@ -122,23 +122,6 @@ def test_generation_promotion_without_automatic_rollback(tmp_path):
     assert "previous_active_checksum" not in manifest
     assert set(manifest["activation_attempts"][0]) == {"source"}
 
-    rule_paths = case_paths(tmp_path, "validator-exception")
-    os.makedirs(rule_paths.rules_dir)
-    with open(rule_paths.packaged, "w") as stream:
-        stream.write("raises")
-    with open(rule_paths.active, "w") as stream:
-        stream.write("active")
-
-    def raising_validator(path, dse):
-        if open(path).read() == "raises":
-            raise RuntimeError("vendor validator failed")
-        return validator(path, dse)
-
-    result = RuleGenerationManager(
-        rule_paths, raising_validator, "new-platform"
-    ).activate()
-    assert result.source == "active"
-
     rule_paths = case_paths(tmp_path, "golden-fallback")
     os.makedirs(rule_paths.rules_dir)
     with open(rule_paths.active, "w") as stream:
@@ -208,6 +191,56 @@ def test_generation_promotion_without_automatic_rollback(tmp_path):
     assert [item["sequence"] for item in history["activation_attempts"]] == list(
         range(1, manager.MAX_ACTIVATION_ATTEMPTS + 1)
     )
+
+
+def test_unexpected_validator_error_leaves_the_inbox_retryable(tmp_path):
+    rule_paths = paths(tmp_path)
+    write_accepted_inbox(rule_paths, "new", active="active")
+    manager = RuleGenerationManager(rule_paths, validator, "platform")
+
+    def broken_validator(_path, _dse):
+        raise RuntimeError("vendor validator failed")
+
+    manager.validator = broken_validator
+    with pytest.raises(RuntimeError, match="vendor validator failed"):
+        manager.activate()
+    assert open(rule_paths.active).read() == "active"
+    assert not os.path.exists(rule_paths.manifest)
+    assert not list((tmp_path / "rules").glob("dld_rules.failed.*"))
+    assert not list((tmp_path / "rules").glob(".dld_rules.candidate.*"))
+
+    manager.validator = validator
+    assert manager.activate().source == "inbox"
+    manifest = json.load(open(rule_paths.manifest))
+    assert manifest["last_attempted_inbox_checksum"] == sha256_file(rule_paths.inbox)
+
+
+def test_manifest_history_is_repaired_and_archives_have_separate_budgets(tmp_path):
+    rule_paths = paths(tmp_path)
+    os.makedirs(rule_paths.rules_dir)
+    with open(rule_paths.active, "w") as stream:
+        stream.write("active")
+    rules_dir = tmp_path / "rules"
+    valid = [rules_dir / "dld_rules.{}-valid.yaml".format(i) for i in range(1, 7)]
+    failed = [rules_dir / "dld_rules.failed.{}-inbox.yaml".format(i) for i in range(7, 14)]
+    for index, archive in enumerate(valid + failed):
+        archive.write_text("active", encoding="utf-8")
+        os.utime(archive, (index, index))
+    with open(rule_paths.manifest, "w") as stream:
+        json.dump(
+            {
+                "activation_attempts": None,
+                "active_checksum": sha256_file(rule_paths.active),
+                "active_generation_path": str(valid[-1]),
+            },
+            stream,
+        )
+
+    assert RuleGenerationManager(rule_paths, validator, "platform").activate().source == "active"
+    manifest = json.load(open(rule_paths.manifest))
+    assert manifest["activation_attempts"] == [manifest["last_attempt"]]
+    assert [archive for archive in valid if archive.is_file()] == valid[-5:]
+    assert [archive for archive in failed if archive.is_file()] == failed[-5:]
 
 
 def test_watcher_authorizes_an_immutable_settled_inbox(tmp_path):
@@ -320,3 +353,82 @@ def test_watcher_stability_state_and_restart_contract(tmp_path, monkeypatch):
             {"shell": False, "check": True},
         )
     ]
+
+
+@pytest.mark.parametrize("replace_while", ("opening", "hashing"))
+def test_replacement_must_settle_under_its_own_identity(tmp_path, monkeypatch, replace_while):
+    import dldd.watcher as watcher_module
+
+    rule_paths = paths(tmp_path)
+    inbox = tmp_path / "inbox" / "dld_rules.yaml"
+    inbox.parent.mkdir()
+    inbox.write_text("old", encoding="utf-8")
+    replaced = inbox.with_suffix(".new")
+    replaced.write_text("new", encoding="utf-8")
+    info = inbox.stat()
+    os.utime(replaced, ns=(info.st_atime_ns, info.st_mtime_ns))
+    now = [100]
+    watcher = RulesWatcher(
+        rule_paths.inbox, rule_paths.lock, rule_paths.watcher_state,
+        settle_time=30, restart=lambda: None, clock=lambda: now[0],
+    )
+    assert watcher.check_once() is False
+    now[0] += 30
+
+    original_open = os.open
+    original_hash = watcher_module.sha256_stream
+
+    def replace_before_open(path, flags, *args, **kwargs):
+        if path == rule_paths.inbox:
+            replaced.replace(inbox)
+        return original_open(path, flags, *args, **kwargs)
+
+    def replace_before_hash(stream):
+        replaced.replace(inbox)
+        return original_hash(stream)
+
+    with monkeypatch.context() as patch:
+        if replace_while == "opening":
+            patch.setattr(os, "open", replace_before_open)
+        else:
+            patch.setattr(watcher_module, "sha256_stream", replace_before_hash)
+        assert watcher.check_once() is False
+
+    assert watcher.check_once() is False
+    now[0] += 29
+    assert watcher.check_once() is False
+    now[0] += 1
+    assert watcher.check_once() is True
+    assert json.load(open(rule_paths.watcher_state))["last_restart_checksum"] == sha256_file(inbox)
+
+
+def test_unattempted_restart_can_retry_but_daemon_acknowledgement_deduplicates(tmp_path):
+    rule_paths = paths(tmp_path)
+    inbox = tmp_path / "inbox" / "dld_rules.yaml"
+    inbox.parent.mkdir()
+    inbox.write_text("new", encoding="utf-8")
+    now = [100]
+    requests = []
+    watcher = RulesWatcher(
+        rule_paths.inbox, rule_paths.lock, rule_paths.watcher_state,
+        settle_time=0, restart=lambda: requests.append(now[0]), clock=lambda: now[0],
+    )
+    assert watcher.check_once() is False
+    assert watcher.check_once() is True
+
+    inbox.write_text("superseded", encoding="utf-8")
+    with open(rule_paths.packaged, "w") as stream:
+        stream.write("packaged")
+    manager = RuleGenerationManager(rule_paths, validator, "platform")
+    assert manager.activate().source == "packaged"
+
+    inbox.write_text("new", encoding="utf-8")
+    assert watcher.check_once() is False
+    now[0] += RESTART_RETRY_SECONDS - 1
+    assert watcher.check_once() is False
+    now[0] += 1
+    assert watcher.check_once() is True
+    assert manager.activate().source == "inbox"
+    now[0] += RESTART_RETRY_SECONDS
+    assert watcher.check_once() is False
+    assert requests == [100, 100 + RESTART_RETRY_SECONDS]

@@ -136,7 +136,7 @@ class HealthzWorker:
                 self._stop.wait(_POLL_SECONDS)
 
     def poll_once(self, block_ms=None):
-        """One bounded replay, parent refresh, and projection pass."""
+        """One bounded stream-consumption, parent refresh, and projection pass."""
 
         client = self.state_db.client()
         self._check_redis_run_id(client)

@@ -62,15 +62,16 @@ def test_restart_reconciles_an_active_dse_fault_after_expansion(
             DSE_FAULT_KEY, status="ACTIVE"
         )
 
+    hook.set_value("DSE_SENSOR0", 21)
     with dse_integration_environment.running() as restarted:
         after = dse_integration_environment.wait_for_row(
             DSE_FAULT_KEY,
-            predicate=lambda unused_row: (
-                restarted.service.orchestrator is not None
-                and (9900002, "DSE_SENSOR0")
-                not in restarted.service.orchestrator.pending_dynamic_faults
-            ),
+            predicate=lambda row: json.loads(row["events"])[0]["value_read"] == "21",
             status="ACTIVE",
+        )
+        assert restarted.service.orchestrator is not None
+        assert (9900002, "DSE_SENSOR0") not in (
+            restarted.service.orchestrator.pending_dynamic_faults
         )
         assert after["origin_time"] == before["origin_time"]
         assert after["occurrences"] == before["occurrences"]

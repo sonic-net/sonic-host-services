@@ -132,7 +132,7 @@ class TestHealthzWorker(unittest.TestCase):
         self.catalog.close()
         self.directory.cleanup()
 
-    def test_replay_publishes_aggregate_without_a_gnoi_call(self):
+    def test_stream_publishes_aggregate_without_a_gnoi_call(self):
         self.redis.append("1-0", **transition("PSU0", "temperature", "ACTIVE", 100))
         self.worker.poll_once()
         self.assertIsNone(self.catalog.get_gap())
@@ -158,6 +158,41 @@ class TestHealthzWorker(unittest.TestCase):
         self.worker.poll_once()
         self.assertEqual(self.redis.rows["COMPONENT_HEALTH_INFO|PSU0"]["status"],
                          "UNHEALTHY")
+
+    def test_sqlite_capacity_skips_and_advances_checkpoint(self):
+        max_pages = self.catalog._db.execute("PRAGMA max_page_count=30").fetchone()[0]
+        active_key = "caller"
+        self.redis.append("1-0", **{
+            **transition("PSU0", "alarm", "ACTIVE", 1), "source_key": active_key,
+        })
+        for index in range(2, 21):
+            self.redis.append(f"{index}-0", producer="test-source", component="PSU0",
+                              active="1", observed_at=index, symptom="🍎" * 1024,
+                              source_key=f"{'s' * 1000}-{index}",
+                              transition_id=f"{'t' * 1000}-{index}")
+        self.redis.append("21-0", kind="observation", producer="test-source",
+                          source_key=active_key, component="PSU0", observed_at=30)
+
+        with self.assertLogs("host_modules.healthz_catalog", level="ERROR") as logs:
+            self.worker.poll_once()
+        self.assertEqual(len(logs.output), 1)
+        self.assertEqual(self.catalog.get_checkpoint(), "21-0")
+        self.assertLessEqual(self.catalog._db.execute("PRAGMA page_count").fetchone()[0],
+                             max_pages)
+        self.assertEqual(self.redis.rows["COMPONENT_HEALTH_INFO|PSU0"], {
+            "status": "UNHEALTHY", "unhealthy_count": "1", "last_unhealthy": "30000000000",
+        })
+        kept = self.catalog._db.execute("SELECT COUNT(*) FROM sources WHERE active=1").fetchone()[0]
+        gap = self.catalog.get_gap()
+        self.assertIn("capacity exhausted", gap["reason"])
+        self.assertEqual(gap["capacity_skipped"], 20 - kept)
+        self.assertEqual(gap["first_available_id"], "20-0")
+        self.assertGreater(kept, 1)
+
+        self.catalog.close()
+        self.catalog = HealthzCatalog(self.catalog.path)
+        self.assertEqual(self.catalog.get_gap(), gap)
+        self.assertEqual(self.catalog.get_checkpoint(), "21-0")
 
     def test_confirmed_observation_updates_time_without_event(self):
         self.redis.append("1-0", **transition("PSU0", "alarm", "ACTIVE", 100))

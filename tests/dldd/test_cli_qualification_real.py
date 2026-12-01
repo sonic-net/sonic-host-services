@@ -35,8 +35,8 @@ class QualificationSources(object):
         self.dse_reads = []
         self.comparator_reads = []
         self.dse_values = {
-            "DSE_SENSOR0": "8",
-            "DSE_SENSOR1": "12",
+            ("DSE_SENSOR0", "DSE_SENSOR|0"): "8",
+            ("DSE_SENSOR1", "DSE_SENSOR|1"): "12",
         }
 
     def read_direct(self, database, table, key):
@@ -55,16 +55,18 @@ class QualificationDSEHook(DSEHook):
                 tuple(
                     DSEBinding(
                         instance=instance,
-                        source_id="DSE_SENSOR|{}".format(instance),
+                        source_id=source_id,
                         value_configs=ValueConfig(type="float"),
                     )
-                    for instance in sorted(self.sources.dse_values)
+                    for instance, source_id in sorted(self.sources.dse_values)
                 )
             )
 
         def get_value(invocation):
-            self.sources.dse_reads.append(invocation.binding.instance)
-            return self.sources.dse_values[invocation.binding.instance]
+            binding = invocation.binding
+            identity = (binding.instance, binding.source_id)
+            self.sources.dse_reads.append(identity)
+            return self.sources.dse_values[identity]
 
         return DSESourceHandle(reference, expand, get_value)
 
@@ -229,7 +231,7 @@ def test_real_yaml_e2e_executes_direct_and_every_dse_instance_without_mutation(
         ("STATE_DB", "DLDD_TEST_SENSOR", "DLDD_TEST_SENSOR|DIRECT0")
     ]
     assert sources.dse_expansions == 1
-    assert sources.dse_reads == ["DSE_SENSOR0", "DSE_SENSOR1"]
+    assert sources.dse_reads == sorted(sources.dse_values)
     assert sources.comparator_reads == ["DSE_SENSOR0", "DSE_SENSOR1"]
     execution = {
         (item["rule"], item["component"]): item["state"]
@@ -253,6 +255,62 @@ def test_real_yaml_e2e_executes_direct_and_every_dse_instance_without_mutation(
     assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == (
         original_paths
     )
+
+
+def test_real_yaml_e2e_counts_each_binding_on_one_component(
+    monkeypatch, tmp_path, capsys
+):
+    sources, platform_dir, rules_path = (
+        _installed_qualification_environment(monkeypatch, tmp_path)
+    )
+    sources.dse_values = {
+        ("DSE_SENSOR0", "DSE_SENSOR|0"): "8",
+        ("DSE_SENSOR0", "DSE_SENSOR|1"): "12",
+    }
+
+    status, payload = _run_cli(capsys, rules_path, platform_dir, "e2e-execute")
+
+    assert status == 0
+    assert sources.dse_reads == sorted(sources.dse_values)
+    (expansion,) = (
+        item for item in payload["probe_results"] if item["stage"] == "expansion"
+    )
+    execution = [
+        item
+        for item in payload["probe_results"]
+        if item["stage"] == "execution" and item["rule_id"] == expansion["rule_id"]
+    ]
+    assert {item["component"] for item in execution} == {"DSE_SENSOR0"}
+    assert {item["state"] for item in execution} == {"MATCH", "NO_MATCH"}
+    assert expansion["instance_count"] == 2
+    assert expansion["binding_keys"] == sorted(
+        item["correlation_key"] for item in execution
+    )
+
+
+def test_real_yaml_e2e_empty_dse_inventory_is_unqualified(
+    monkeypatch, tmp_path, capsys
+):
+    sources, platform_dir, rules_path = (
+        _installed_qualification_environment(monkeypatch, tmp_path)
+    )
+    sources.dse_values.clear()
+
+    status, payload = _run_cli(capsys, rules_path, platform_dir, "e2e-execute")
+
+    assert status == 1
+    assert payload["qualification_result"] == "FAILED"
+    assert sources.dse_expansions == 1
+    assert sources.dse_reads == []
+    (expansion,) = (
+        item for item in payload["probe_results"] if item["stage"] == "expansion"
+    )
+    assert expansion["state"] == "UNQUALIFIED"
+    assert expansion["binding_keys"] == []
+    assert expansion["instance_count"] == 0
+    assert {item["rule_id"]: item["state"] for item in payload["rule_results"]} == {
+        9910001: "MATCH", 9910002: "UNQUALIFIED",
+    }
 
 
 def test_real_yaml_static_cli_localizes_one_broken_rule(

@@ -6,6 +6,7 @@ import runpy
 import sys
 from configparser import ConfigParser
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,3 +107,27 @@ def test_installed_daemon_and_watcher_entrypoint_contract(monkeypatch):
         17,
     )
     assert instance.checked is True
+
+
+@pytest.mark.parametrize(
+    "vendor, configured, expected",
+    [
+        (90, OSError("CONFIG_DB disconnected"), 90),
+        (OSError("vendor defaults unreadable"), 45, 45),
+        (90, 45, 45),
+    ],
+)
+def test_watcher_settle_time_keeps_the_available_configuration(vendor, configured, expected):
+    load_settle_time = runpy.run_path(str(WATCHER))["configured_settle_time"]
+    namespace = load_settle_time.__globals__
+
+    def read(value):
+        if isinstance(value, OSError):
+            raise value
+        return {"rules_inbox_settle_time": value}
+
+    namespace["detect_identity"] = lambda: SimpleNamespace(platform="test")
+    namespace["load_vendor_defaults"] = lambda _path: read(vendor)
+    namespace["ConfigDBProvider"] = lambda: SimpleNamespace(load=lambda: read(configured))
+
+    assert load_settle_time() == expected

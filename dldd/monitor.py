@@ -78,12 +78,10 @@ class AsyncCollectionPool:
         max_workers: int = DEFAULT_ASYNC_COLLECTION_WORKERS,
         max_pending: int = DEFAULT_ASYNC_COLLECTION_PENDING,
         recheck_reserve: int = DEFAULT_ASYNC_RECHECK_RESERVE,
-        monotonic_clock: Callable[[], float] = time.monotonic,
     ) -> None:
         max_workers = max(1, int(max_workers))
         max_pending = max(0, int(max_pending))
         recheck_reserve = min(max(0, int(recheck_reserve)), max_pending)
-        self._clock = monotonic_clock
         self._jobs = PriorityQueue()
         self._sequence = count()
         self._total_slots = threading.BoundedSemaphore(
@@ -94,16 +92,6 @@ class AsyncCollectionPool:
         )
         self._state_lock = threading.Lock()
         self._closed = False
-        self._worker_count = max_workers
-        self._busy_workers = 0
-        self._queued_jobs = 0
-        self._queue_latency_seconds = 0.0
-        self._queue_latency_samples = 0
-        self._execution_seconds = 0.0
-        self._execution_samples = 0
-        self._metrics_started_at = self._clock()
-        self._utilization_updated_at = self._metrics_started_at
-        self._busy_worker_seconds = 0.0
         self._workers = start_daemon_workers(
             max_workers, "dldd-async-collection-", self._worker
         )
@@ -128,95 +116,25 @@ class AsyncCollectionPool:
                     self._normal_slots.release()
                 return False
             priority = 0 if high_priority else 1
-            submitted_at = self._clock()
-            self._queued_jobs += 1
             self._jobs.put_nowait(
                 (
                     priority,
                     next(self._sequence),
-                    (
-                        token,
-                        collector,
-                        completion_queue,
-                        normal_slot,
-                        submitted_at,
-                    ),
+                    (token, collector, completion_queue, normal_slot),
                 )
             )
         return True
 
-    def metrics(self) -> Dict[str, float]:
-        """Return a consistent service-lifetime pool telemetry snapshot."""
-
-        with self._state_lock:
-            now = self._clock()
-            self._advance_utilization(now)
-            elapsed = max(0.0, now - self._metrics_started_at)
-            queue_average = (
-                self._queue_latency_seconds / self._queue_latency_samples
-                if self._queue_latency_samples
-                else 0.0
-            )
-            execution_average = (
-                self._execution_seconds / self._execution_samples
-                if self._execution_samples
-                else 0.0
-            )
-            utilization = (
-                self._busy_worker_seconds
-                / (elapsed * self._worker_count)
-                * 100.0
-                if elapsed
-                else 0.0
-            )
-            return {
-                "async_pool_workers": self._worker_count,
-                "async_pool_busy": self._busy_workers,
-                "async_pool_queued": self._queued_jobs,
-                "async_pool_avg_queue_latency_ms": round(
-                    queue_average * 1000.0, 3
-                ),
-                "async_pool_avg_execution_time_ms": round(
-                    execution_average * 1000.0, 3
-                ),
-                "async_pool_avg_utilization_percent": round(utilization, 3),
-            }
-
-    def _advance_utilization(self, now: float) -> None:
-        elapsed = max(0.0, now - self._utilization_updated_at)
-        self._busy_worker_seconds += elapsed * self._busy_workers
-        self._utilization_updated_at = now
-
     def _worker(self) -> None:
         while True:
             _, _, job = self._jobs.get()
-            execution_started_at = None
-            normal_slot = False
             try:
                 if job is None:
                     return
-                (
-                    token,
-                    collector,
-                    completion_queue,
-                    normal_slot,
-                    submitted_at,
-                ) = job
+                token, collector, completion_queue, normal_slot = job
                 with self._state_lock:
-                    self._queued_jobs -= 1
                     if self._closed:
-                        execute = False
-                    else:
-                        execute = True
-                        execution_started_at = self._clock()
-                        self._queue_latency_seconds += max(
-                            0.0, execution_started_at - submitted_at
-                        )
-                        self._queue_latency_samples += 1
-                        self._advance_utilization(execution_started_at)
-                        self._busy_workers += 1
-                if not execute:
-                    continue
+                        continue
                 try:
                     result = collector()
                 except Exception as error:
@@ -225,16 +143,6 @@ class AsyncCollectionPool:
                     AsyncCollectionCompletion(token, result)
                 )
             finally:
-                if execution_started_at is not None:
-                    execution_completed_at = self._clock()
-                    with self._state_lock:
-                        self._advance_utilization(execution_completed_at)
-                        self._busy_workers -= 1
-                        self._execution_seconds += max(
-                            0.0,
-                            execution_completed_at - execution_started_at,
-                        )
-                        self._execution_samples += 1
                 if job is not None:
                     self._total_slots.release()
                     if normal_slot:
@@ -713,33 +621,30 @@ class MonitorThread(threading.Thread):
         self.drain_async_completions()
         cycle_now = self.clock() if now is None else now
         items = self.plan.item_snapshot()
-        for key in sorted(items):
+        due_items = []
+        for key in items:
+            state = self.plan.state_by_key[key]
+            if state.state == MonitorWorkState.RECHECK_REQUESTED:
+                due = state.recheck_not_before
+                due_items.append((0, cycle_now if due is None else due, key))
+            elif include_normal and state.state in (
+                MonitorWorkState.READY, MonitorWorkState.DEGRADED
+            ):
+                # Keep the original due time until collection is admitted.
+                if state.next_sample_due is None:
+                    state.next_sample_due = cycle_now
+                due_items.append((1, state.next_sample_due, key))
+
+        for priority, due, key in sorted(due_items):
             self.progress_at = self.clock()
             state = self.plan.state_by_key[key]
-            recheck = state.state == MonitorWorkState.RECHECK_REQUESTED
+            recheck = priority == 0
             key_now = self.clock() if respect_schedule else cycle_now
-            if not recheck and (
-                not include_normal
-                or state.state
-                not in (MonitorWorkState.READY, MonitorWorkState.DEGRADED)
-            ):
-                continue
-            if (
-                recheck
-                and state.recheck_not_before is not None
-                and key_now < state.recheck_not_before
-            ):
+            if (recheck or respect_schedule) and key_now < due:
                 continue
             item = items[key]
             next_sample_due: Optional[float] = None
             if not recheck:
-                attempt_time = key_now
-                if (
-                    respect_schedule
-                    and state.next_sample_due is not None
-                    and attempt_time < state.next_sample_due
-                ):
-                    continue
                 # Schedule each key from its own collection attempt.
                 interval = (
                     item.sampling_interval
@@ -748,7 +653,7 @@ class MonitorThread(threading.Thread):
                         monitor_type_for_source(item.source_type)
                     ]
                 )
-                next_sample_due = attempt_time + interval
+                next_sample_due = key_now + interval
             if item.async_collection:
                 if (
                     self._submit_async_collection(key, state, item)

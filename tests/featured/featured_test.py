@@ -393,7 +393,8 @@ class TestFeatureHandler(TestCase):
             'has_global_scope': 'True',
         }
 
-        feature_handler.sync_feature_scope(feature)
+        with mock.patch.object(feature_handler, 'get_systemd_unit_state', return_value='loaded'):
+            feature_handler.sync_feature_scope(feature)
         mock_db.set_entry.assert_called_with(featured.FEATURE_TBL, 'sflow', None)
 
     def test_sync_state_field_two_phase_ordering(self):
@@ -1677,6 +1678,40 @@ class TestAbsentFeature(TestCase):
         self.assertEqual('swss' in self.handler._features_pending_config, fail_reload)
         reloads = [c for c in self.run.call_args_list if c.args[0][2] == 'daemon-reload']
         self.assertEqual(len(reloads), 1)
+
+    @parameterized.expand([('update',), ('startup',)])
+    @patchfs
+    def test_identical_feature_update_retries_failed_policy_reload(self, path, fs):
+        fs.create_dir(featured.FeatureHandler.SYSTEMD_SYSTEM_DIR)
+        self.load_state = 'loaded'
+        self.config['runtime_type'] = 'host'
+        reloads = []
+        config_path = os.path.join(self.handler.SYSTEMD_SERVICE_CONF_DIR.format('swss'),
+                                   'auto_restart.conf')
+
+        def run_systemctl(cmd, **kwargs):
+            if cmd[2] == 'daemon-reload':
+                with open(config_path) as config_file:
+                    reloads.append(config_file.read())
+                if len(reloads) == 1:
+                    raise subprocess.CalledProcessError(1, cmd, stderr='reload failed')
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        self.run.side_effect = run_systemctl
+        if path == 'startup':
+            self.handler.sync_state_field({'swss': self.config})
+        else:
+            self.config['state'] = 'enabled'
+            self.handler._cached_config['swss'] = featured.Feature(
+                'swss', dict(self.config, auto_restart='disabled'))
+            self.handler.handler('swss', 'SET', self.config)
+
+        self.assertIn('swss', self.handler._features_pending_config)
+        self.handler.handler('swss', 'SET', self.config)
+        self.handler.handler('swss', 'SET', self.config)
+
+        self.assertEqual(reloads, ['[Service]\nRestart=on-failure\n'] * 2)
+        self.assertNotIn('swss', self.handler._features_pending_config)
 
     @patchfs
     def test_partial_instance_config_is_applied_before_enable(self, fs):

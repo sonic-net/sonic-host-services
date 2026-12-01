@@ -86,6 +86,7 @@ def qualify_e2e(bundle, adapters, invalid_rule_ids=()) -> E2EQualificationResult
                     stage="expansion",
                     component=None,
                     instance_count=0,
+                    binding_keys=[],
                     reason=reason,
                 )
             )
@@ -93,18 +94,17 @@ def qualify_e2e(bundle, adapters, invalid_rule_ids=()) -> E2EQualificationResult
             rule_info[(base.rule_id, None)] = base.rule_name
             continue
 
-        dse_instances = {
-            item.component_name
-            for item in expanded
-            if item.dse_binding is not None
-        }
+        binding_keys = sorted(
+            {item.correlation_key for item in expanded if item.dse_binding is not None}
+        )
         event_results.append(
             _event_result(
                 base,
                 "EXPANDED",
                 stage="expansion",
                 component=None,
-                instance_count=len(dse_instances),
+                instance_count=len(binding_keys),
+                binding_keys=binding_keys,
             )
         )
         for item in expanded:

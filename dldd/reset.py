@@ -91,21 +91,10 @@ def clear_runtime_state(
         for key, payload in sorted(faults.items()):
             if payload["status"] != "ACTIVE":
                 continue
-            episode = (
-                payload.get("origin_time")
-                or payload.get("last_detection_time")
-                or "legacy"
-            )
             transition = {
                 "producer": DLDD_FAULT_PRODUCER,
                 "source_key": key,
-                "transition_id": uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    "dldd-clear-state:{}:{}:{}:{}".format(
-                        key, episode, payload.get("occurrences", ""),
-                        payload.get("rule_id", ""),
-                    ),
-                ).hex,
+                "transition_id": uuid.uuid4().hex,
                 "component": payload["component_name"],
                 "component_type": payload.get("component_type", ""),
                 "symptom": payload["symptom"],

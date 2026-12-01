@@ -4,12 +4,14 @@ from dataclasses import replace
 from copy import deepcopy
 import json
 from queue import Empty, Queue
+import sys
 from threading import Event as ThreadEvent, Thread
 import time
 
 import pytest
 
 from dldd.adapters import (
+    CLIAdapter,
     DSEAdapter,
     adapter_map,
 )
@@ -919,82 +921,6 @@ def test_async_collection_pool_capacity_failure_and_shutdown_lifecycle():
     assert completions.empty()
 
 
-def test_async_collection_pool_reports_lifetime_timing_and_usage():
-    class ManualClock(object):
-        def __init__(self):
-            self.value = 0.0
-
-        def __call__(self):
-            return self.value
-
-    clock = ManualClock()
-    first_started = ThreadEvent()
-    first_release = ThreadEvent()
-    second_started = ThreadEvent()
-    second_release = ThreadEvent()
-    completions = Queue()
-    pool = AsyncCollectionPool(
-        max_workers=1,
-        max_pending=1,
-        recheck_reserve=0,
-        monotonic_clock=clock,
-    )
-
-    def first():
-        first_started.set()
-        first_release.wait(1)
-        return result(EvaluationResultType.NO_MATCH, False)
-
-    def second():
-        second_started.set()
-        second_release.wait(1)
-        return result(EvaluationResultType.NO_MATCH, False)
-
-    try:
-        assert pool.metrics() == {
-            "async_pool_workers": 1,
-            "async_pool_busy": 0,
-            "async_pool_queued": 0,
-            "async_pool_avg_queue_latency_ms": 0.0,
-            "async_pool_avg_execution_time_ms": 0.0,
-            "async_pool_avg_utilization_percent": 0.0,
-        }
-        assert pool.submit("first", first, completions)
-        assert first_started.wait(1)
-
-        clock.value = 1.0
-        assert pool.submit("second", second, completions)
-        metrics = pool.metrics()
-        assert metrics["async_pool_busy"] == 1
-        assert metrics["async_pool_queued"] == 1
-        assert metrics["async_pool_avg_utilization_percent"] == 100.0
-
-        clock.value = 2.0
-        first_release.set()
-        assert second_started.wait(1)
-        assert pool.metrics()["async_pool_avg_queue_latency_ms"] == 500.0
-
-        clock.value = 4.0
-        second_release.set()
-        assert completions.get(timeout=1).token == "first"
-        assert completions.get(timeout=1).token == "second"
-        deadline = time.monotonic() + 1
-        while pool.metrics()["async_pool_busy"] and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert pool.metrics() == {
-            "async_pool_workers": 1,
-            "async_pool_busy": 0,
-            "async_pool_queued": 0,
-            "async_pool_avg_queue_latency_ms": 500.0,
-            "async_pool_avg_execution_time_ms": 2000.0,
-            "async_pool_avg_utilization_percent": 100.0,
-        }
-    finally:
-        first_release.set()
-        second_release.set()
-        pool.shutdown()
-
-
 def test_async_collection_pool_serializes_submit_with_shutdown():
     pool = AsyncCollectionPool(max_workers=1, max_pending=0)
     original_slots = pool._normal_slots
@@ -1074,12 +1000,12 @@ def test_async_monitor_admission_priority_and_cadence_lifecycle():
         async_collection_pool=pool,
     )
     try:
-        monitor.poll_once()
+        monitor.poll_once(now=0)
 
         state = monitor.plan.state_by_key["waiting"]
         assert state.state == MonitorWorkState.READY
         assert state.last_attempt_timestamp is None
-        assert state.next_sample_due is None
+        assert state.next_sample_due == 0
         assert state.consecutive_failure_count == 0
         assert len(adapter.results) == 1
         assert monitor.diagnostics[-1]["reason"] == (
@@ -1257,6 +1183,66 @@ def test_async_monitor_admission_priority_and_cadence_lifecycle():
 
     assert state.state == MonitorWorkState.COLLECTING
     assert state.next_sample_due == 100.0
+
+
+def test_async_monitor_admits_oldest_due_work_under_sustained_saturation():
+    clock = [0.0]
+    calls = []
+    release = ThreadEvent()
+    items = {
+        key: replace(
+            work_item(key), async_collection=True,
+            sampling_interval=1, sampling_interval_is_explicit=True,
+        )
+        for key in ("a", "b", "c")
+    }
+    execution_plan = replace(plan(items["a"]), items_by_key=items)
+    pool = AsyncCollectionPool(max_workers=1, max_pending=0)
+
+    class BlockingAdapter:
+        def collect(self, item):
+            calls.append(item.correlation_key)
+            release.wait(2)
+            return result(EvaluationResultType.NO_MATCH, False)
+
+    monitor = MonitorThread(
+        execution_plan, {"test": BlockingAdapter()}, Queue(),
+        async_collection_pool=pool, clock=lambda: clock[0],
+    )
+    try:
+        for now in (0, 10, 20, 30, 40):
+            clock[0] = now
+            release.clear()
+            monitor.poll_once(respect_schedule=True)
+            release.set()
+            pool._jobs.join()
+        assert calls == ["a", "b", "c", "a", "b"]
+    finally:
+        release.set()
+        pool.shutdown()
+
+
+@pytest.mark.parametrize("stdout, expected", [
+    ("ready", EvaluationResultType.MATCH),
+    ("ready but incomplete", EvaluationResultType.COLLECTION_ERROR),
+])
+def test_cli_monitor_rejects_truncated_stdout(stdout, expected):
+    item = replace(
+        work_item(), source_type="cli",
+        source={
+            "argv": [
+                sys.executable, "-c", "import sys; sys.stdout.write(sys.argv[1])", stdout,
+            ],
+            "max_output_bytes": 5,
+        },
+        evaluation={"type": "string", "operator": "equals", "value": "ready"},
+    )
+
+    sample = CLIAdapter().collect(item)
+
+    assert sample.result == expected
+    if expected == EvaluationResultType.COLLECTION_ERROR:
+        assert "stdout exceeded 5 bytes" in sample.error
 
 
 def test_async_result_publication_and_error_containment():

@@ -2,8 +2,10 @@ from __future__ import absolute_import
 
 import pytest
 
+from dldd.config import DLDDConfig
 from dldd.ownership import is_dldd_fault_payload
 from dldd.reset import clear_runtime_state
+from dldd.runtime import FaultRecord
 from dldd.telemetry import TelemetryPublisher
 from host_modules.healthz_catalog import HealthzCatalog
 from tests.dldd_fakes import FakeStateDB
@@ -168,6 +170,40 @@ def test_clear_all_updates_healthz_and_preserves_rows_on_write_failure(
         assert catalog.get_aggregate("PSU0")["status"] == "HEALTHY"
         assert catalog.get_aggregate("PSU0")["unhealthy_count"] == 1
         assert key not in values
+    finally:
+        catalog.close()
+
+
+def test_clear_all_applies_both_fault_episodes_within_one_second(tmp_path, monkeypatch):
+    state_db = FakeStateDB()
+    publisher = TelemetryPublisher(state_db, DLDDConfig())
+    stream_name = publisher.FAULT_TRANSITIONS_STREAM
+    state_file = str(tmp_path / "state.json")
+    monkeypatch.setattr("dldd.reset.time.time", lambda: 100.9)
+    catalog = HealthzCatalog(tmp_path / "catalog.sqlite3")
+    try:
+        for detected_at in (100.1, 100.5):
+            fault = FaultRecord(
+                rule_id=1000001, rule_name="RULE_A", rule_version="1.0.0",
+                schema_version="0.0.1", active_rules_checksum="sha256:test",
+                component_type="POWER_SUPPLY", component_name="PSU0",
+                symptom="DLDD", severity="CRITICAL", priority=1, error_type="POWER",
+                origin_time=detected_at, last_detection_time=detected_at,
+            )
+            assert publisher.publish_fault(fault)
+            assert catalog.apply_transition(*state_db.streams[stream_name][-1])
+            assert catalog.get_aggregate("PSU0")["status"] == "UNHEALTHY"
+
+            assert clear_runtime_state(state_db, state_file, include_faults=True).faults == 1
+            assert fault.redis_key not in state_db.values
+            assert catalog.apply_transition(*state_db.streams[stream_name][-1])
+            assert catalog.get_aggregate("PSU0")["status"] == "HEALTHY"
+
+        stream = state_db.streams[stream_name]
+        assert len(stream) == 4
+        assert len({entry["transition_id"] for _, entry in stream}) == 4
+        clear_runtime_state(state_db, state_file, include_faults=True)
+        assert len(state_db.streams[stream_name]) == 4
     finally:
         catalog.close()
 

@@ -9,9 +9,9 @@ import logging
 import os
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, List, Mapping, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Iterable, List, Mapping, Optional, Tuple
 
 from .filesystem import (
     atomic_copy,
@@ -24,10 +24,19 @@ from .timestamps import floor_timestamp, floor_timestamp_fields
 from .validation import MAX_SOURCE_BYTES
 
 LOGGER = logging.getLogger(__name__)
+ACTIVATION_MANIFEST_NAME = "activation.json"
 
 
 class NoRulesAvailable(RuntimeError):
     """Raised when none of the configured rules generation files exists."""
+
+
+class RulesActivationRejected(RuntimeError):
+    """A startup with no usable candidate and its rule-scoped diagnostics."""
+
+    def __init__(self, message: str, broken_rules: Tuple[Mapping[str, Any], ...]) -> None:
+        super().__init__(message)
+        self.broken_rules = broken_rules
 
 
 @dataclass(frozen=True)
@@ -65,7 +74,7 @@ class RulePaths:
 
     @property
     def manifest(self) -> str:
-        return os.path.join(self.rules_dir, "activation.json")
+        return os.path.join(self.rules_dir, ACTIVATION_MANIFEST_NAME)
 
     @property
     def watcher_state(self) -> str:
@@ -99,7 +108,11 @@ class ActivationResult:
 
 def sha256_file(path: str) -> str:
     with open(path, "rb") as stream:
-        content = read_bounded(stream, MAX_SOURCE_BYTES)
+        return sha256_stream(stream)
+
+
+def sha256_stream(stream: BinaryIO) -> str:
+    content = read_bounded(stream, MAX_SOURCE_BYTES)
     return "sha256:{}".format(hashlib.sha256(content).hexdigest())
 
 
@@ -145,17 +158,22 @@ class RuleGenerationManager:
             # Remove obsolete rollback metadata during the next activation.
             for key in ("previous_active_checksum", "previous_active_generation_path"):
                 manifest.pop(key, None)
-            for attempt in manifest.get("activation_attempts", []):
-                if isinstance(attempt, dict):
-                    for key in (
-                        "previous_checksum",
-                        "fallback_used",
-                        "fallback_reasons",
-                        "rollback_used",
-                    ):
-                        attempt.pop(key, None)
+            history = manifest.get("activation_attempts")
+            if not isinstance(history, list):
+                history = []
+            history = [attempt for attempt in history if isinstance(attempt, dict)]
+            for attempt in history:
+                for key in (
+                    "previous_checksum",
+                    "fallback_used",
+                    "fallback_reasons",
+                    "rollback_used",
+                ):
+                    attempt.pop(key, None)
+            manifest["activation_attempts"] = history[-self.MAX_ACTIVATION_ATTEMPTS :]
             candidates = self._candidates(manifest)
             failures = []
+            broken_rules = ()
             candidate_present = False
             for source, path in candidates:
                 if not os.path.lexists(path):
@@ -169,88 +187,80 @@ class RuleGenerationManager:
                     failures.append(message)
                     self._record_attempt(manifest, source, "", failure_reason=message)
                     continue
-                try:
-                    staged = self._stage_candidate(path)
-                except (OSError, RuntimeError) as error:
-                    message = "{} candidate could not be staged: {}".format(
-                        source, error
-                    )
-                    LOGGER.warning(message)
-                    failures.append(message)
-                    self._record_attempt(manifest, source, "", failure_reason=message)
-                    continue
                 checksum = ""
-                attempt = None
-                archive_failure = True
-                try:
-                    # Validate and promote the same immutable snapshot.
-                    checksum = sha256_file(staged)
-                    if source == "inbox":
-                        accepted_checksum = load_json_object(
-                            self.paths.watcher_state
-                        ).get("last_restart_checksum")
-                        if checksum != accepted_checksum:
-                            archive_failure = False
-                            raise RuntimeError(
-                                "staged inbox no longer matches the watcher-accepted generation"
-                            )
+                with ExitStack() as cleanup:
                     try:
-                        validation = self.validator(staged, self.paths.dse)
-                    except Exception as error:
-                        validation = CandidateValidation(
-                            False,
-                            0,
-                            errors=("candidate validation failed: {}".format(error),),
+                        staged = self._stage_candidate(path)
+                        cleanup.callback(unlink_if_exists, staged)
+                        checksum = sha256_file(staged)
+                        if source == "inbox":
+                            accepted_checksum = load_json_object(
+                                self.paths.watcher_state
+                            ).get("last_restart_checksum")
+                            if checksum != accepted_checksum:
+                                raise RuntimeError(
+                                    "staged inbox no longer matches the watcher-accepted generation"
+                                )
+                    except (OSError, RuntimeError) as error:
+                        message = "{} candidate could not be staged: {}".format(
+                            source, error
                         )
-                    if sha256_file(staged) != checksum:
-                        raise RuntimeError(
-                            "candidate changed while it was being validated"
-                        )
-                    attempt = self._record_attempt(
-                        manifest, source, checksum, validation
-                    )
-                    if not validation.activatable:
-                        reasons = tuple(attempt["errors"])
-                        failures.extend(
-                            "{} candidate rejected: {}".format(source, reason)
-                            for reason in reasons
-                        )
-                        self._archive_failed(staged, checksum, source)
-                        continue
-                    generation_path = manifest.get("active_generation_path")
-                    if (
-                        path != self.paths.active
-                        or manifest.get("active_checksum") != checksum
-                    ):
-                        generation_path = self._promote(staged, checksum)
-                except Exception as error:
-                    message = "{} candidate activation failed: {}".format(
-                        source, error
-                    )
-                    LOGGER.warning(message)
-                    failures.append(message)
-                    if attempt is None:
-                        attempt = self._record_attempt(
+                        LOGGER.warning(message)
+                        failures.append(message)
+                        self._record_attempt(
                             manifest, source, checksum, failure_reason=message
                         )
-                    else:
-                        attempt["activation_result"] = "FAILED"
-                        errors = attempt.setdefault("errors", [])
-                        if message not in errors:
-                            errors.append(message)
-                        attempt["reason"] = "; ".join(errors)
-                        manifest["last_attempt"] = attempt
-                    if archive_failure:
+                        continue
+
+                    # Only a returned validation result can reject supplied content.
+                    validation = self.validator(staged, self.paths.dse)
+                    attempt = None
+                    try:
+                        if sha256_file(staged) != checksum:
+                            raise RuntimeError(
+                                "candidate changed while it was being validated"
+                            )
+                        attempt = self._record_attempt(
+                            manifest, source, checksum, validation
+                        )
+                        if not validation.activatable:
+                            # Keep the highest-priority scoped diagnostics within one candidate budget.
+                            broken_rules = broken_rules or validation.broken_rules
+                            failures.extend(
+                                "{} candidate rejected: {}".format(source, reason)
+                                for reason in attempt["errors"]
+                            )
+                            self._archive_failed(staged, checksum, source)
+                            continue
+                        generation_path = manifest.get("active_generation_path")
+                        if (
+                            path != self.paths.active
+                            or manifest.get("active_checksum") != checksum
+                        ):
+                            generation_path = self._promote(staged, checksum)
+                    except Exception as error:
+                        message = "{} candidate activation failed: {}".format(
+                            source, error
+                        )
+                        LOGGER.warning(message)
+                        failures.append(message)
+                        if attempt is None:
+                            self._record_attempt(
+                                manifest, source, checksum, failure_reason=message
+                            )
+                        else:
+                            attempt["activation_result"] = "FAILED"
+                            errors = attempt["errors"]
+                            if message not in errors:
+                                errors.append(message)
+                            attempt["reason"] = "; ".join(errors)
                         try:
-                            if checksum:
-                                self._archive_failed(staged, checksum, source)
+                            self._archive_failed(staged, checksum, source)
                         except Exception:
                             LOGGER.exception(
                                 "unable to archive failed %s candidate", source
                             )
-                    continue
-                finally:
-                    unlink_if_exists(staged)
+                        continue
                 validation_result = (
                     "DEGRADED" if validation.broken_rules else "PASSED"
                 )
@@ -308,9 +318,12 @@ class RuleGenerationManager:
             }
             atomic_write_json(self.paths.manifest, manifest)
             self._prune_generations(manifest)
-            raise RuntimeError("no candidate produced a usable rules generation: {}".format(
-                "; ".join(failures or ["no candidate exists"])
-            ))
+            raise RulesActivationRejected(
+                "no candidate produced a usable rules generation: {}".format(
+                    "; ".join(failures or ["no candidate exists"])
+                ),
+                broken_rules,
+            )
 
     def _stage_candidate(self, source_path: str) -> str:
         """Copy one stable candidate snapshot onto the promotion filesystem."""
@@ -354,7 +367,7 @@ class RuleGenerationManager:
             else:
                 try:
                     checksum = sha256_file(self.paths.inbox)
-                except RuntimeError:
+                except (OSError, RuntimeError):
                     candidates.append(("inbox", self.paths.inbox))
                     checksum = ""
                 watcher = load_json_object(self.paths.watcher_state)
@@ -436,16 +449,9 @@ class RuleGenerationManager:
     def _append_attempt(
         self, manifest: dict, attempt: Mapping
     ) -> None:
-        history = manifest.get("activation_attempts", [])
-        if not isinstance(history, list):
-            history = []
-        normalized_history = [
-            dict(item) for item in history if isinstance(item, Mapping)
-        ]
-        normalized_history.append(attempt)
-        manifest["activation_attempts"] = normalized_history[
-            -self.MAX_ACTIVATION_ATTEMPTS :
-        ]
+        history = manifest.setdefault("activation_attempts", [])
+        history.append(attempt)
+        del history[:-self.MAX_ACTIVATION_ATTEMPTS]
         manifest["last_attempt"] = attempt
 
     def _promote(self, source_path: str, checksum: str) -> str:
@@ -476,25 +482,22 @@ class RuleGenerationManager:
     def _prune_generations(self, manifest: Mapping[str, Any]) -> None:
         prefix = "dld_rules."
         suffix = ".yaml"
-        paths = []
+        recent_valid = []
+        recent_failed = []
         for name in os.listdir(self.paths.rules_dir):
             if name.startswith(prefix) and name.endswith(suffix) and name != "dld_rules.active.yaml":
                 path = os.path.join(self.paths.rules_dir, name)
-                paths.append((os.path.getmtime(path), path))
-        paths.sort(reverse=True)
-        protected = {
-            manifest.get("active_generation_path"),
-        }
-        protected.discard(None)
-        kept = 0
-        for _, path in paths:
-            if path in protected or kept < self.retention:
-                kept += 1
-                continue
-            try:
-                os.unlink(path)
-            except OSError as error:
-                LOGGER.warning("unable to prune rules generation %s: %s", path, error)
+                history = recent_failed if name.startswith("dld_rules.failed.") else recent_valid
+                history.append((os.path.getmtime(path), path))
+        for paths in (recent_valid, recent_failed):
+            paths.sort(reverse=True)
+            for _, path in paths[self.retention :]:
+                if path == manifest.get("active_generation_path"):
+                    continue
+                try:
+                    os.unlink(path)
+                except OSError as error:
+                    LOGGER.warning("unable to prune rules generation %s: %s", path, error)
 
 
 class BrokenRuleStateStore:

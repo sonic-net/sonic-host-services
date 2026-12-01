@@ -7,6 +7,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from dldd.watcher import RulesWatcher
+
 from .conftest import integration_rule_document
 
 
@@ -41,6 +43,12 @@ def test_present_invalid_candidate_without_fallback_stays_fatal(
             running.service.fatal_reason
         )
         assert status["reason"] == running.service.fatal_reason
+        assert status["active_rules_checksum"] == ""
+        diagnostics = json.loads(status["broken_rules"])
+        assert len(diagnostics) == 1
+        assert diagnostics[0]["rule"] == "DLDD_INTEGRATION_THRESHOLD"
+        assert diagnostics[0]["state"] == "BROKEN"
+        assert "severity" in diagnostics[0]["reason"]
 
 
 def test_existing_active_generation_is_reused_without_rollback_metadata(
@@ -48,17 +56,24 @@ def test_existing_active_generation_is_reused_without_rollback_metadata(
 ):
     invalid = deepcopy(integration_rule_document())
     del invalid["signatures"][0]["signature"]["metadata"]["severity"]
-    environment = integration_environment_factory(document=invalid)
+    environment = integration_environment_factory(document=None)
     active = Path(environment.paths.active)
     active.parent.mkdir(parents=True, exist_ok=True)
-    active.write_text(
-        yaml.safe_dump(integration_rule_document(), sort_keys=False),
-        encoding="utf-8",
-    )
+    active_content = yaml.safe_dump(integration_rule_document(), sort_keys=False)
+    active.write_text(active_content, encoding="utf-8")
     Path(environment.paths.manifest).write_text(
         json.dumps({"platform_identity": "test-platform|TEST-PRODUCT|TEST-SOFTWARE"}),
         encoding="utf-8",
     )
+    inbox = Path(environment.paths.inbox)
+    inbox.parent.mkdir(parents=True, exist_ok=True)
+    inbox.write_text(yaml.safe_dump(invalid, sort_keys=False), encoding="utf-8")
+    watcher = RulesWatcher(
+        environment.paths.inbox, environment.paths.lock,
+        environment.paths.watcher_state, settle_time=0, restart=lambda: None,
+    )
+    assert watcher.check_once() is False
+    assert watcher.check_once() is True
 
     with environment.running() as running:
         status = environment.wait_for_status("OK")
@@ -68,8 +83,12 @@ def test_existing_active_generation_is_reused_without_rollback_metadata(
         manifest = json.loads(
             Path(environment.paths.manifest).read_text(encoding="utf-8")
         )
-        activated = manifest["activation_attempts"][-1]
+        rejected, activated = manifest["activation_attempts"]
+        assert rejected["source"] == "inbox"
+        assert rejected["activation_result"] == "REJECTED"
+        assert rejected["broken_rule_count"] == 1
         assert activated["activation_result"] == "ACTIVATED"
+        assert active.read_text(encoding="utf-8") == active_content
 
 
 def test_one_schema_error_rejects_the_whole_candidate(

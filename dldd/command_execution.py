@@ -152,12 +152,14 @@ def run_checked_shell_free(
     encoding_errors: str = "replace",
     error_encoding: Optional[str] = None,
     strip_error: bool = False,
+    require_complete_stdout: bool = False,
 ) -> str:
     """Run bounded argv and return text, raising on a non-zero exit.
 
     ``error_context`` adds a stable ``"<context> exited <code>:"`` prefix.
     Omitting it preserves stderr as the complete error message. Callers whose
     wire contract excludes command line endings may request ``strip_error``.
+    ``require_complete_stdout`` rejects a bounded prefix used as a sample.
     """
 
     result = run_shell_free(
@@ -175,6 +177,12 @@ def run_checked_shell_free(
                 error_context, result.returncode, error
             )
         raise error_type(error)
+    if require_complete_stdout and result.stdout_truncated:
+        raise error_type(
+            "{} stdout exceeded {} bytes".format(
+                error_context or "command", max_output_bytes
+            )
+        )
     return result.stdout_text(encoding, encoding_errors)
 
 

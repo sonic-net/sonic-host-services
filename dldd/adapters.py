@@ -404,6 +404,7 @@ class CLIAdapter(DataSourceAdapter):
             error_type=AdapterError,
             error_context="CLI source",
             encoding=item.source.get("encoding", "utf-8"),
+            require_complete_stdout=True,
         )
         return _extract_path(stdout.strip(), item.source.get("path"))
 

@@ -7,6 +7,7 @@ from dataclasses import asdict
 import json
 import logging
 import os
+from pathlib import Path
 import subprocess
 
 from .config import DLDDConfig
@@ -70,7 +71,7 @@ def validate_rules(args) -> int:
         dse_registry=dse_registry,
         compatibility_matcher=compatibility_matcher,
     )
-    result = load_rules(args.file, context, materialize=not static_only)
+    result = load_rules(Path(args.file), context, materialize=not static_only)
     reported_result = result
     probe_results = None
     rule_results = None

@@ -410,8 +410,9 @@ def dse_retirement_fixture(
         last_detection_time=11,
         repair_actions=("ACTION_REPLACE",),
         remote_action_time_window=77,
+        inactive_deadline=1260 if record_status == "INACTIVE" else None,
     )
-    orchestrator.telemetry.publish_fault(record)
+    orchestrator.telemetry.publish_fault(record, publication_time=1234.9)
     if runtime_item:
         identity = (item.rule_id, item.component_name)
         orchestrator.faults[identity] = record

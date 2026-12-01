@@ -62,7 +62,6 @@ MAX_DOCUMENT_NODES = 100000
 MAX_COLLECTION_ITEMS = 10000
 MAX_SCALAR_BYTES = 1024 * 1024
 MAX_SIGNATURES = 1024
-MAX_YAML_ALIASES = 0
 MAX_ISSUES_PER_CANDIDATE = 4096
 MAX_SERIALIZED_DIAGNOSTIC_BYTES = 1024 * 1024
 MAX_DIAGNOSTIC_MESSAGE_BYTES = 1024
@@ -115,7 +114,13 @@ class RulesParseError(ValueError):
 
 if yaml is not None:
     class _UniqueKeySafeLoader(yaml.SafeLoader):
-        """SafeLoader variant that rejects ambiguous duplicate keys."""
+        """SafeLoader variant that rejects aliases and duplicate keys."""
+
+        def compose_node(self, parent, index):
+            if self.check_event(yaml.events.AliasEvent):
+                line = self.peek_event().start_mark.line + 1
+                raise RulesParseError("YAML aliases are not allowed", line)
+            return super().compose_node(parent, index)
 
         def construct_mapping(self, node, deep=False):
             keys = set()
@@ -237,29 +242,6 @@ def _enforce_document_limits(document):
             stack.extend((item, depth + 1, nested) for item in value)
 
 
-def _check_yaml_alias_limit(text):
-    yaml_module = yaml
-    if yaml_module is None:
-        return
-    aliases = 0
-    try:
-        events = yaml_module.parse(text, Loader=_UniqueKeySafeLoader)
-        for event in events:
-            if isinstance(event, yaml_module.events.AliasEvent):
-                aliases += 1
-                if aliases > MAX_YAML_ALIASES:
-                    mark = getattr(event, "start_mark", None)
-                    raise RulesParseError(
-                        "YAML aliases are not allowed",
-                        mark.line + 1 if mark is not None else 1,
-                    )
-    except RulesParseError:
-        raise
-    except Exception:
-        # The document loader reports the parse diagnostic.
-        return
-
-
 def _build_source_lines(root_node):
     """Map validator JSONPath-like paths to one-based YAML/JSON node lines."""
 
@@ -337,7 +319,9 @@ def _file_gate(document, supported_versions=SUPPORTED_SCHEMA_VERSIONS):
         _issue(
             issues,
             "unsupported_schema_version",
-            "unsupported schema version {!r}".format(version),
+            "unsupported schema version (installed versions are {})".format(
+                ", ".join(sorted(supported_versions))
+            ),
             "$.schema_version",
         )
     return issues
@@ -807,6 +791,7 @@ def validate_document(
 
     context = context or ValidationContext()
     source_lines = source_lines or {}
+    registry = contract_registry or DEFAULT_CONTRACT_REGISTRY
     version = (
         document.get("schema_version")
         if isinstance(document, Mapping)
@@ -815,15 +800,15 @@ def validate_document(
     try:
         _enforce_document_limits(document)
     except (RulesParseError, RecursionError, UnicodeError) as error:
+        contract = registry.get(version) if isinstance(version, str) else None
         return _file_failure(
-            version,
+            contract.version if contract is not None else None,
             (ContractIssue("parse_error", _parse_error_message(error), "$"),),
             source_lines,
         )
-    registry = contract_registry or DEFAULT_CONTRACT_REGISTRY
     file_issues = _file_gate(document, frozenset(registry.versions))
     if file_issues:
-        return _file_failure(version, file_issues, source_lines)
+        return _file_failure(None, file_issues, source_lines)
 
     if not isinstance(version, str):
         raise RuntimeError("validated schema version is unavailable")
@@ -940,7 +925,9 @@ def _load_text(source):
     if isinstance(source, bytes):
         return _bounded_text(source)
     if isinstance(source, os.PathLike):
-        with open(str(source), "rb") as stream:
+        if not os.path.isfile(source):
+            raise OSError("rules source is not a regular file")
+        with open(source, "rb") as stream:
             return _bounded_text(stream.read(MAX_SOURCE_BYTES + 1))
     if isinstance(source, str):
         try:
@@ -1005,7 +992,6 @@ def _parse_document_with_lines(source):
             json_error_line,
         )
 
-    _check_yaml_alias_limit(text)
     loader = _UniqueKeySafeLoader(text)
     try:
         node = loader.get_single_node()
@@ -1015,7 +1001,7 @@ def _parse_document_with_lines(source):
         return document, source_lines or {"$": 1}
     except RulesParseError:
         raise
-    except Exception as error:
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError) as error:
         raise RulesParseError(
             "invalid YAML or JSON",
             _parse_error_line(error),

@@ -24,6 +24,16 @@ DEFAULT_SOURCE_RETAIN_SECONDS = 24 * 60 * 60
 SOURCE_PRUNE_GRACE_SECONDS = 60
 _MAX_SECONDS = ((1 << 63) - 1) // 1000000000
 _CHECKPOINT = "healthz_checkpoint"
+_RECLAIM_BATCH = 64
+_CAPACITY_GAP = "Healthz catalog capacity exhausted; transition skipped"
+_METADATA_BYTES = {
+    _CHECKPOINT: 1024,
+    "redis_run_id": 512,
+    "gap_reason": 2048,
+    "gap_recorded_at": 20,
+    "gap_first_available_id": 1024,
+    "capacity_skipped": 20,
+}
 LOGGER = logging.getLogger(__name__)
 
 
@@ -63,6 +73,14 @@ def _active(value):
     if value in ("0", 0, False):
         return 0
     raise ValueError("active must be 0 or 1")
+
+
+def _sqlite_full(error):
+    # Older supported Python versions expose the SQLite message only.
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is None:
+        return str(error) == "database or disk is full"
+    return code == sqlite3.SQLITE_FULL
 
 
 def _secure_existing(path, directory=False):
@@ -176,7 +194,6 @@ class HealthzCatalog:
                 last_transition_id TEXT,
                 last_artifact_id TEXT,
                 retain_until INTEGER,
-                legacy INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(producer, source_key)
             );
             CREATE INDEX IF NOT EXISTS sources_component_active
@@ -189,7 +206,8 @@ class HealthzCatalog:
             );
             CREATE TABLE IF NOT EXISTS metadata (
                 name TEXT PRIMARY KEY,
-                value TEXT NOT NULL
+                value TEXT NOT NULL,
+                padding BLOB
             );
             CREATE TABLE IF NOT EXISTS transition_history (
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -207,6 +225,11 @@ class HealthzCatalog:
             self._db.execute(
                 "ALTER TABLE events ADD COLUMN source TEXT NOT NULL DEFAULT 'stream'"
             )
+        if "padding" not in {
+            row["name"] for row in self._db.execute("PRAGMA table_info(metadata)")
+        }:
+            self._db.execute("ALTER TABLE metadata ADD COLUMN padding BLOB")
+        self._retry_after_reclaim(self._reserve_metadata)
         if self._meta("sources_migrated") is None:
             old = self._db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='faults'"
@@ -214,8 +237,8 @@ class HealthzCatalog:
             if old:
                 self._db.execute(
                     "INSERT OR IGNORE INTO sources(producer,source_key,component,"
-                    "symptom,active,last_artifact_id,legacy) "
-                    "SELECT producer,fault_key,component,symptom,active,artifact_id,1 "
+                    "symptom,active,last_artifact_id) "
+                    "SELECT producer,fault_key,component,symptom,active,artifact_id "
                     "FROM faults"
                 )
             if self._meta("checkpoint") and self._meta(_CHECKPOINT) is None:
@@ -227,9 +250,7 @@ class HealthzCatalog:
                     reason += f"; prior gap: {previous}"
                 self._set_meta("gap_reason", reason[:512])
                 self._set_meta("gap_recorded_at", str(int(time.time())))
-                self._db.execute(
-                    "DELETE FROM metadata WHERE name='gap_first_available_id'"
-                )
+                self._set_meta("gap_first_available_id", None)
             self._set_meta("sources_migrated", "1")
         with self._transaction():
             self._prune_transition_history()
@@ -244,24 +265,38 @@ class HealthzCatalog:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 yield
-            except BaseException:
-                self._db.execute("ROLLBACK")
-                raise
-            else:
                 self._db.execute("COMMIT")
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
 
     def _meta(self, name):
         row = self._db.execute(
             "SELECT value FROM metadata WHERE name=?", (name,)
         ).fetchone()
-        return row["value"] if row else None
+        return (row["value"] or None) if row else None
 
     def _set_meta(self, name, value):
+        value = value or ""
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        # Leave room for checkpoint/gap updates even when data pages are full.
+        # Keep the original TEXT value readable by older catalog binaries.
+        padding = _METADATA_BYTES.get(name, 0) - len(value.encode("utf-8"))
         self._db.execute(
-            "INSERT INTO metadata(name,value) VALUES(?,?) "
-            "ON CONFLICT(name) DO UPDATE SET value=excluded.value",
-            (name, value),
+            "INSERT INTO metadata(name,value,padding) VALUES(?,?,zeroblob(?)) "
+            "ON CONFLICT(name) DO UPDATE SET value=excluded.value,padding=excluded.padding",
+            (name, value, max(0, padding)),
         )
+
+    def _reserve_metadata(self):
+        with self._transaction():
+            for name in _METADATA_BYTES:
+                if not self._db.execute(
+                    "SELECT 1 FROM metadata WHERE name=? AND padding IS NOT NULL", (name,)
+                ).fetchone():
+                    self._set_meta(name, self._meta(name))
 
     def get_checkpoint(self):
         with self._lock:
@@ -295,27 +330,29 @@ class HealthzCatalog:
         if resume_after_id is not None:
             _stream_parts(resume_after_id)
         with self._transaction():
-            self._set_meta("gap_reason", reason)
-            self._set_meta("gap_recorded_at", str(int(time.time())))
-            if first_available_id is not None:
-                self._set_meta("gap_first_available_id", first_available_id)
-            else:
-                self._db.execute(
-                    "DELETE FROM metadata WHERE name='gap_first_available_id'"
-                )
-            if resume_after_id is not None:
-                self._set_meta(_CHECKPOINT, resume_after_id)
+            self._record_gap(reason, first_available_id, resume_after_id)
+
+    def _record_gap(self, reason, first_available_id, resume_after_id):
+        self._set_meta("gap_reason", reason)
+        self._set_meta("gap_recorded_at", str(int(time.time())))
+        self._set_meta("gap_first_available_id", first_available_id)
+        if resume_after_id is not None:
+            self._set_meta(_CHECKPOINT, resume_after_id)
 
     def get_gap(self):
         with self._lock:
             reason = self._meta("gap_reason")
             if reason is None:
                 return None
-            return {
+            gap = {
                 "reason": reason,
                 "recorded_at": int(self._meta("gap_recorded_at")),
                 "first_available_id": self._meta("gap_first_available_id"),
             }
+            skipped = self._meta("capacity_skipped")
+            if skipped:
+                gap["capacity_skipped"] = int(skipped)
+            return gap
 
     def _active_count(self, component):
         return self._db.execute(
@@ -324,7 +361,7 @@ class HealthzCatalog:
         ).fetchone()["total"]
 
     def _insert_event(self, stream_id, component, component_type, symptom,
-                      status, observed_at, artifact_id, source):
+                      status, observed_at, artifact_id):
         if artifact_id:
             prior = self._db.execute(
                 "SELECT 1 FROM events WHERE event_id=? OR artifact_id=?",
@@ -340,9 +377,9 @@ class HealthzCatalog:
         event_id = artifact_id or f"hz-{uuid.uuid4().hex}"
         self._db.execute(
             "INSERT INTO events(event_id,stream_id,component,component_type,"
-            "symptom,status,observed_at,artifact_id,source) VALUES(?,?,?,?,?,?,?,?,?)",
+            "symptom,status,observed_at,artifact_id) VALUES(?,?,?,?,?,?,?,?)",
             (event_id, stream_id, component, component_type, symptom,
-             status, observed_at, artifact_id, source),
+             status, observed_at, artifact_id),
         )
         return artifact_id
 
@@ -350,30 +387,54 @@ class HealthzCatalog:
         count = self._db.execute("SELECT COUNT(*) AS total FROM events").fetchone()["total"]
         excess = count - self.max_events
         if excess > 0:
-            # Keep a component's newest event before its older events.
-            self._db.execute(
-                "DELETE FROM events WHERE seq IN ("
-                "SELECT e.seq FROM events e ORDER BY "
-                "e.seq=(SELECT MAX(latest.seq) FROM events latest "
-                "WHERE latest.component=e.component), "
-                "e.acknowledged DESC, e.seq ASC LIMIT ?)",
-                (excess,),
-            )
+            self._delete_oldest_events(excess)
+        self._prune_expired_sources()
+
+    def _delete_oldest_events(self, limit):
+        # Keep a component's newest event before its older events.
+        return self._db.execute(
+            "DELETE FROM events WHERE seq IN ("
+            "SELECT e.seq FROM events e ORDER BY "
+            "e.seq=(SELECT MAX(latest.seq) FROM events latest "
+            "WHERE latest.component=e.component), "
+            "e.acknowledged DESC, e.seq ASC LIMIT ?)",
+            (limit,),
+        ).rowcount
+
+    def _prune_expired_sources(self):
         # An inactive source's transition ID must survive as long as the
         # producer retains its current row.  Allow for rounded Redis TTLs.
-        self._db.execute(
+        return self._db.execute(
             "DELETE FROM sources WHERE active=0 AND retain_until IS NOT NULL "
             "AND retain_until<=?", (int(time.time()) - SOURCE_PRUNE_GRACE_SECONDS,),
-        )
+        ).rowcount
 
     def _prune_transition_history(self):
         count = self._db.execute("SELECT COUNT(*) FROM transition_history").fetchone()[0]
         if count > self._max_transitions:
-            self._db.execute(
-                "DELETE FROM transition_history WHERE seq IN ("
-                "SELECT seq FROM transition_history ORDER BY seq LIMIT ?)",
-                (count - self._max_transitions,),
-            )
+            self._delete_oldest_transitions(count - self._max_transitions)
+
+    def _delete_oldest_transitions(self, limit):
+        return self._db.execute(
+            "DELETE FROM transition_history WHERE seq IN ("
+            "SELECT seq FROM transition_history ORDER BY seq LIMIT ?)",
+            (limit,),
+        ).rowcount
+
+    def _retry_after_reclaim(self, operation):
+        try:
+            return operation()
+        except sqlite3.OperationalError as error:
+            if not _sqlite_full(error):
+                raise
+            # Reclaim separately so the space survives a second failed write.
+            with self._transaction():
+                removed = self._prune_expired_sources()
+                removed += self._delete_oldest_events(_RECLAIM_BATCH)
+                removed += self._delete_oldest_transitions(_RECLAIM_BATCH)
+            if not removed:
+                raise
+        return operation()
 
     def _remember_transition(self, producer, source_key, transition_id):
         self._db.execute(
@@ -390,14 +451,38 @@ class HealthzCatalog:
         Observation records use only their stream checkpoint.
         """
         _stream_parts(stream_id)
+        with self._lock:
+            try:
+                return self._retry_after_reclaim(
+                    lambda: self._apply_transition(stream_id, transition)
+                )
+            except sqlite3.OperationalError as error:
+                if not _sqlite_full(error):
+                    raise
+            with self._transaction():
+                if self._already_consumed(stream_id):
+                    return False
+                previous_reason = self._meta("gap_reason")
+                skipped = int(self._meta("capacity_skipped") or 0)
+                self._record_gap(_CAPACITY_GAP, stream_id, stream_id)
+                self._set_meta("capacity_skipped", str(skipped + 1))
+            if previous_reason != _CAPACITY_GAP:
+                LOGGER.error("Healthz transition history gap: %s at %s",
+                             _CAPACITY_GAP, stream_id)
+            return False
+
+    def _already_consumed(self, stream_id):
+        checkpoint = self._meta(_CHECKPOINT)
+        return checkpoint and _stream_parts(stream_id) <= _stream_parts(checkpoint)
+
+    def _apply_transition(self, stream_id, transition):
         if transition.get("kind") == "observation":
             producer = _text(transition["producer"], "producer")
             source_key = _text(transition["source_key"], "source_key")
             component = _text(transition["component"], "component")
             observed_at = _seconds(transition["observed_at"])
             with self._transaction():
-                checkpoint = self._meta(_CHECKPOINT)
-                if checkpoint and _stream_parts(stream_id) <= _stream_parts(checkpoint):
+                if self._already_consumed(stream_id):
                     return False
                 updated = self._db.execute(
                     "UPDATE aggregates SET last_unhealthy=MAX("
@@ -439,11 +524,8 @@ class HealthzCatalog:
             retain_until = None
         if not active and retain_until is None:
             retain_until = max(observed_at, int(time.time())) + DEFAULT_SOURCE_RETAIN_SECONDS
-        replay = _active(transition.get("replay", "0"))
-
         with self._transaction():
-            checkpoint = self._meta(_CHECKPOINT)
-            if checkpoint and _stream_parts(stream_id) <= _stream_parts(checkpoint):
+            if self._already_consumed(stream_id):
                 return False
             prior = self._db.execute(
                 "SELECT * FROM sources WHERE producer=? AND source_key=?",
@@ -469,48 +551,38 @@ class HealthzCatalog:
             aggregate = self._db.execute(
                 "SELECT * FROM aggregates WHERE component=?", (component,)
             ).fetchone()
-            # An existing DUT catalog predates producer transition IDs.  Its
-            # first matching DLDD replay seeds the ID without duplicating an
-            # already retained event or incrementing unhealthy-count.
-            migrated_replay = bool(
-                prior and prior["legacy"] and replay and prior["active"] == active
-                and aggregate is not None
-                and aggregate["status"] == ("UNHEALTHY" if active else "HEALTHY")
-                and (artifact_id is None or artifact_id == prior["last_artifact_id"])
-            )
             new_count = old_count - was_active + active
             event_status = None
-            if not migrated_replay:
-                if active:
-                    event_status = "UNHEALTHY"
-                elif new_count == 0:
-                    event_status = "HEALTHY"
-                elif artifact_id and (
-                    prior is None or artifact_id != prior["last_artifact_id"]
-                ):
-                    # A locally recovered source can have a new archive even
-                    # while another source keeps the component unhealthy.
-                    event_status = "UNHEALTHY"
+            if active:
+                event_status = "UNHEALTHY"
+            elif new_count == 0:
+                event_status = "HEALTHY"
+            elif artifact_id and (
+                prior is None or artifact_id != prior["last_artifact_id"]
+            ):
+                # A locally recovered source can have a new archive even
+                # while another source keeps the component unhealthy.
+                event_status = "UNHEALTHY"
             claimed_artifact = None
             if event_status:
                 claimed_artifact = self._insert_event(
                     stream_id, component, component_type, symptom, event_status,
-                    observed_at, artifact_id, "replay" if replay else "stream",
+                    observed_at, artifact_id,
                 )
             self._db.execute(
                 "INSERT INTO sources(producer,source_key,component,symptom,active,"
-                "last_transition_id,last_artifact_id,retain_until,legacy) "
-                "VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(producer,source_key) DO UPDATE SET "
+                "last_transition_id,last_artifact_id,retain_until) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(producer,source_key) DO UPDATE SET "
                 "component=excluded.component,symptom=excluded.symptom,"
                 "active=excluded.active,last_transition_id=excluded.last_transition_id,"
                 "last_artifact_id=excluded.last_artifact_id,"
-                "retain_until=excluded.retain_until,legacy=0",
+                "retain_until=excluded.retain_until",
                 (producer, source_key, component, symptom, active, transition_id,
                  claimed_artifact or (prior["last_artifact_id"] if prior else None),
                  retain_until),
             )
             count = aggregate["unhealthy_count"] if aggregate else 0
-            if active and not migrated_replay and (
+            if active and (
                 old_count == 0 or aggregate is None
                 or aggregate["status"] != "UNHEALTHY"
             ):
