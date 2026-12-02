@@ -57,6 +57,17 @@ fn run_command(cmd: &[&str]) -> Option<String> {
     }
 }
 
+/// Whether the command succeeds and its output contains `needle` (lowercase), ignoring case.
+/// Unlike run_command, a failure is not logged: callers use it to probe for optional support.
+fn command_output_contains(program: &str, args: &[&str], needle: &str) -> bool {
+    match Command::new(program).args(args).output() {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).to_lowercase().contains(needle)
+        }
+        _ => false,
+    }
+}
+
 fn get_terminal_name(pid: u32) -> String {
     match procfs::process::Process::new(pid as i32) {
         Ok(proc) => match proc.stat() {
@@ -299,24 +310,10 @@ impl ProcDockerStats {
         let kernel_cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
         let enforced = kernel_cmdline.contains("sonic_fips=1") || kernel_cmdline.contains("fips=1");
 
-        // Check FIPS runtime status - simplified to match Python logic: not any(exitcode)
-        let enabled = {
-            match Command::new("openssl")
-                .args(&["engine", "-vv"])
-                .output()
-            {
-                Ok(output) => {
-                    if output.status.success() {
-                        // Search for "symcryp" case-insensitive in the output
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        stdout.to_lowercase().contains("symcryp")
-                    } else {
-                        false
-                    }
-                }
-                Err(_) => false,
-            }
-        };
+        // Check FIPS runtime status: OpenSSL has loaded the SymCrypt provider (OpenSSL 3) or, failing that,
+        // the SymCrypt engine (OpenSSL 1.1.1 has no providers)
+        let enabled = command_output_contains("openssl", &["list", "-providers"], "symcryptprovider")
+            || command_output_contains("openssl", &["engine", "-vv"], "symcryp");
 
         let key = "FIPS_STATS|state";
         let mut stats = HashMap::new();
@@ -415,6 +412,18 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert!(result.contains_key("DOCKER_STATS|abc123"));
         assert_eq!(result["DOCKER_STATS|abc123"].get("NAME").map(String::as_str), Some("valid-container"));
+    }
+
+    #[test]
+    fn test_command_output_contains() {
+        // `openssl list -providers` on a FIPS image prints the provider name in lowercase
+        assert!(command_output_contains("echo", &["  symcryptprovider"], "symcryptprovider"));
+        // `openssl engine -vv` prints "(symcrypt) SCOSSL (SymCrypt engine for OpenSSL)"
+        assert!(command_output_contains("echo", &["(symcrypt) SCOSSL (SymCrypt engine for OpenSSL)"], "symcryp"));
+        assert!(!command_output_contains("echo", &["  default"], "symcryptprovider"));
+        // A failing or missing command counts as not found
+        assert!(!command_output_contains("sh", &["-c", "echo symcryptprovider; exit 1"], "symcryptprovider"));
+        assert!(!command_output_contains("/nonexistent/openssl", &["list", "-providers"], "symcryptprovider"));
     }
 
     #[test]
