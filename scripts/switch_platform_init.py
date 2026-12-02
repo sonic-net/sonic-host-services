@@ -251,9 +251,24 @@ class SwitchPlatformInit:
     """
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, NAME, BOOT_LOADER_LC)
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, PARENT, CHASSIS)
-    bios_version = self.run_command(["cat", BIOS_VERSION_FILE])
+    bios_version = self.get_bios_version()
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, SOFTWARE_VERSION, bios_version)
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, TYPE, BOOT_LOADER_UC)
+
+  def get_bios_version(self) -> str:
+    """Get the platform BIOS version, falling back to the DMI version."""
+    try:
+      import sonic_platform
+
+      chassis = sonic_platform.platform.Platform().get_chassis()
+      for component in chassis.get_all_components():
+        if component.get_name() == "BIOS":
+          bios_version = component.get_firmware_version()
+          if bios_version and bios_version != NOT_APPLICABLE:
+            return bios_version
+    except Exception as error:
+      logger.warning("Unable to read BIOS version from platform API: %s", error)
+    return self.run_command(["cat", BIOS_VERSION_FILE])
 
   def populate_active_network_stack(self) -> None:
     """Write SW comp info elements to STATE_DB: SW_COMP_INFO|network_stack0
