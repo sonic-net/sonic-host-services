@@ -764,12 +764,26 @@ class FeatureHandler(object):
 
     def sync_feature_delay_state(self, feature):
         current_entry = self._config_db.get_entry('FEATURE', feature.name)
-        current_feature_delay_state = current_entry.get('delayed') if current_entry else None
+
+        # Row missing, or left without 'state' while it is being removed: do not write to it.
+        if not current_entry or 'state' not in current_entry:
+            return
+
+        current_feature_delay_state = current_entry.get('delayed')
 
         if str(feature.delayed) == str(current_feature_delay_state):
             return
 
         self._config_db.mod_entry('FEATURE', feature.name, {'delayed': str(feature.delayed)})
+
+        # If the row was deleted between the read above and mod_entry, mod_entry
+        # recreated it with only 'delayed'. Remove that partial row, as
+        # sync_feature_scope does.
+        post_entry = self._config_db.get_entry('FEATURE', feature.name)
+        if post_entry and 'state' not in post_entry:
+            self._config_db.set_entry('FEATURE', feature.name, None)
+            return
+
         for ns, db in self.ns_cfg_db.items():
             db.mod_entry('FEATURE', feature.name, {'delayed': str(feature.delayed)})
 
