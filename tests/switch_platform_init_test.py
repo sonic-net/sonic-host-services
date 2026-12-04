@@ -20,6 +20,14 @@ class TestSwitchPlatformInit(unittest.TestCase):
     patch = mock.patch.object(ppi, 'DBConnector')
     self.connector = patch.start()
     self.addCleanup(patch.stop)
+    self.platform_api = mock.MagicMock()
+    self.chassis = (
+        self.platform_api.platform.Platform.return_value.get_chassis.return_value
+    )
+    self.chassis.get_all_components.return_value = []
+    patch = mock.patch.dict(sys.modules, {'sonic_platform': self.platform_api})
+    patch.start()
+    self.addCleanup(patch.stop)
 
   def test_init_uses_three_explicit_native_socket_connections(self):
     ppi.SwitchPlatformInit()
@@ -238,15 +246,82 @@ class TestSwitchPlatformInit(unittest.TestCase):
     platform.run_command = mock.MagicMock()
     platform.run_command.return_value = '1.1.1'
     platform.state_db = mock.MagicMock()
-    platform.populate_version_dictionary = mock.MagicMock()
-    platform.populate_version_dictionary.return_value = {
-        'onie_version': '2020.11',
-        'onie_kernel_version': '4.9.581',
-    }
     platform.write_sw_bootloader_paths()
     platform.state_db.hset.assert_any_call(
         ppi.SW_COMP_INFO_BOOTLOADER, ppi.SOFTWARE_VERSION, '1.1.1'
     )
+    platform.run_command.assert_called_once_with(['cat', ppi.BIOS_VERSION_FILE])
+
+  def test_write_sw_bootloader_paths_prefers_customized_platform_bios(self):
+    onie = mock.Mock()
+    onie.get_name.return_value = 'ONIE'
+    bios = mock.Mock()
+    bios.get_name.return_value = 'BIOS'
+    bios.get_firmware_version.return_value = '0ACLH004_02.02.010_9600'
+    self.chassis.get_all_components.return_value = [onie, bios]
+    platform = ppi.SwitchPlatformInit()
+    platform.run_command = mock.Mock(return_value='5.11')
+
+    platform.write_sw_bootloader_paths()
+
+    platform.state_db.hset.assert_has_calls([
+        mock.call(ppi.SW_COMP_INFO_BOOTLOADER, ppi.NAME, ppi.BOOT_LOADER_LC),
+        mock.call(ppi.SW_COMP_INFO_BOOTLOADER, ppi.PARENT, ppi.CHASSIS),
+        mock.call(
+            ppi.SW_COMP_INFO_BOOTLOADER,
+            ppi.SOFTWARE_VERSION,
+            '0ACLH004_02.02.010_9600',
+        ),
+        mock.call(ppi.SW_COMP_INFO_BOOTLOADER, ppi.TYPE, ppi.BOOT_LOADER_UC),
+    ])
+    platform.run_command.assert_not_called()
+    onie.get_firmware_version.assert_not_called()
+
+  def test_write_sw_bootloader_paths_without_platform_api(self):
+    platform = ppi.SwitchPlatformInit()
+    platform.run_command = mock.Mock(return_value='5.11')
+    with mock.patch.dict(sys.modules, {'sonic_platform': None}):
+      platform.write_sw_bootloader_paths()
+    platform.state_db.hset.assert_any_call(
+        ppi.SW_COMP_INFO_BOOTLOADER, ppi.SOFTWARE_VERSION, '5.11'
+    )
+    platform.run_command.assert_called_once_with(['cat', ppi.BIOS_VERSION_FILE])
+
+  def test_write_sw_bootloader_paths_without_platform_bios_version(self):
+    bios = mock.Mock()
+    bios.get_name.return_value = 'BIOS'
+    self.chassis.get_all_components.return_value = [bios]
+    for version in (None, '', 'N/A'):
+      with self.subTest(version=version):
+        bios.get_firmware_version.return_value = version
+        platform = ppi.SwitchPlatformInit()
+        platform.state_db = mock.Mock()
+        platform.run_command = mock.Mock(return_value='5.11')
+        platform.write_sw_bootloader_paths()
+        platform.state_db.hset.assert_any_call(
+            ppi.SW_COMP_INFO_BOOTLOADER, ppi.SOFTWARE_VERSION, '5.11'
+        )
+        platform.run_command.assert_called_once_with(
+            ['cat', ppi.BIOS_VERSION_FILE]
+        )
+
+  def test_write_sw_bootloader_paths_platform_bios_error(self):
+    bios = mock.Mock()
+    bios.get_name.return_value = 'BIOS'
+    self.chassis.get_all_components.return_value = [bios]
+    for error in (NotImplementedError, RuntimeError, OSError):
+      with self.subTest(error=error):
+        bios.get_firmware_version.side_effect = error('BIOS unavailable')
+        platform = ppi.SwitchPlatformInit()
+        platform.state_db = mock.Mock()
+        platform.run_command = mock.Mock(return_value='5.11')
+        platform.write_sw_bootloader_paths()
+        platform.state_db.hset.assert_any_call(
+            ppi.SW_COMP_INFO_BOOTLOADER, ppi.SOFTWARE_VERSION, '5.11'
+        )
+        platform.run_command.assert_called_once_with(
+            ['cat', ppi.BIOS_VERSION_FILE]
+        )
 
   def test_write_sw_network_stack_paths(self):
     platform = ppi.SwitchPlatformInit()
