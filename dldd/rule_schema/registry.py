@@ -1,0 +1,158 @@
+"""Immutable exact-version registry for installed DLDD rule contracts."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple, get_args
+
+from pydantic import BaseModel, TypeAdapter
+
+from .v0_0_1 import (
+    EnvelopeV001,
+    RulesDocumentV001,
+    SCHEMA_VERSION,
+    SignatureWrapperV001,
+    signature_v001_to_domain,
+)
+
+
+class ContractRegistryError(RuntimeError):
+    """The installed model registry is missing, corrupt, or inconsistent."""
+
+
+@dataclass(frozen=True)
+class RuleContract:
+    version: str
+    envelope_model: type[BaseModel]
+    signature_model: type[BaseModel]
+    document_model: type[BaseModel]
+    to_domain: Callable[..., Any]
+    envelope: TypeAdapter = field(init=False)
+    signature: TypeAdapter = field(init=False)
+    document: TypeAdapter = field(init=False)
+
+    def __post_init__(self) -> None:
+        for name, model in (
+            ("envelope", self.envelope_model),
+            ("signature", self.signature_model),
+            ("document", self.document_model),
+        ):
+            if not isinstance(model, type) or not issubclass(model, BaseModel):
+                raise ContractRegistryError(
+                    "DLDD contract {} has invalid {} model".format(
+                        self.version, name
+                    )
+                )
+            object.__setattr__(self, name, TypeAdapter(model))
+
+    # Explicit aliases keep registry call sites self-documenting.
+    @property
+    def envelope_adapter(self) -> TypeAdapter:
+        return self.envelope
+
+    @property
+    def signature_adapter(self) -> TypeAdapter:
+        return self.signature
+
+    def validate_envelope(self, value):
+        return self.envelope.validate_python(value, strict=True)
+
+    def validate_signature(self, value):
+        return self.signature.validate_python(value, strict=True)
+
+    def validate_document(self, value):
+        return self.document.validate_python(value, strict=True)
+
+
+def _literal_version(model: type[BaseModel]) -> Optional[str]:
+    try:
+        annotation = model.model_fields["schema_version"].annotation
+    except (AttributeError, KeyError):
+        return None
+    values = get_args(annotation)
+    if len(values) != 1 or not isinstance(values[0], str):
+        return None
+    return values[0]
+
+
+class ContractRegistry:
+    """Read-only registry populated exclusively by installed Python code."""
+
+    def __init__(self, contracts: Mapping[str, RuleContract]):
+        installed: Dict[str, RuleContract] = {}
+        for key in contracts:
+            if not isinstance(key, str) or not key:
+                raise ContractRegistryError(
+                    "DLDD contract registry keys must be non-empty strings"
+                )
+        for key in sorted(contracts):
+            contract = contracts[key]
+            if not isinstance(contract, RuleContract):
+                raise ContractRegistryError(
+                    "DLDD contract {} is not a RuleContract".format(key)
+                )
+            if contract.version != key:
+                raise ContractRegistryError(
+                    "DLDD contract key {} does not match version {}".format(
+                        key, contract.version
+                    )
+                )
+            declared = _literal_version(contract.document_model)
+            if declared != key:
+                raise ContractRegistryError(
+                    "DLDD contract {} model declares schema_version {!r}".format(
+                        key, declared
+                    )
+                )
+            envelope_declared = _literal_version(contract.envelope_model)
+            if envelope_declared != key:
+                raise ContractRegistryError(
+                    "DLDD contract {} envelope declares schema_version {!r}".format(
+                        key, envelope_declared
+                    )
+                )
+            if not callable(contract.to_domain):
+                raise ContractRegistryError(
+                    "DLDD contract {} has no DTO-to-domain converter".format(key)
+                )
+            installed[key] = contract
+        if not installed:
+            raise ContractRegistryError("no DLDD rule contracts are installed")
+        self._contracts = MappingProxyType(installed)
+
+    @property
+    def versions(self) -> Tuple[str, ...]:
+        return tuple(self._contracts)
+
+    def get(self, version: str) -> Optional[RuleContract]:
+        return self._contracts.get(version)
+
+    def require_exact(self, version: str) -> RuleContract:
+        contract = self.get(version)
+        if contract is None:
+            raise ContractRegistryError(
+                "unsupported schema_version {!r}".format(version)
+            )
+        return contract
+
+
+_V001_CONTRACT = RuleContract(
+    version=SCHEMA_VERSION,
+    envelope_model=EnvelopeV001,
+    signature_model=SignatureWrapperV001,
+    document_model=RulesDocumentV001,
+    to_domain=signature_v001_to_domain,
+)
+
+CONTRACTS = MappingProxyType({SCHEMA_VERSION: _V001_CONTRACT})
+DEFAULT_CONTRACT_REGISTRY = ContractRegistry(CONTRACTS)
+
+
+__all__ = (
+    "CONTRACTS",
+    "DEFAULT_CONTRACT_REGISTRY",
+    "ContractRegistry",
+    "ContractRegistryError",
+    "RuleContract",
+)

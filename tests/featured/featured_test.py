@@ -393,7 +393,8 @@ class TestFeatureHandler(TestCase):
             'has_global_scope': 'True',
         }
 
-        feature_handler.sync_feature_scope(feature)
+        with mock.patch.object(feature_handler, 'get_systemd_unit_state', return_value='loaded'):
+            feature_handler.sync_feature_scope(feature)
         mock_db.set_entry.assert_called_with(featured.FEATURE_TBL, 'sflow', None)
 
     def test_sync_state_field_two_phase_ordering(self):
@@ -462,6 +463,49 @@ class TestFeatureHandler(TestCase):
 
             feature_handler.update_systemd_config(feature)
             mock_reload.assert_called_once()
+
+    @parameterized.expand([
+        ('host', 'enabled', 'on-failure'),
+        ('host', 'disabled', 'no'),
+        ('container', 'enabled', 'always'),
+        ('container', 'disabled', 'no'),
+    ])
+    @patchfs
+    def test_restart_drop_in_preserves_host_success(self, runtime_type, auto_restart, expected, fs):
+        """Exercise the actual generated drop-in, not just the base unit."""
+        feature_handler = featured.FeatureHandler.__new__(featured.FeatureHandler)
+        feature_handler._device_config = {}
+        feature_handler.SYSTEMD_SERVICE_CONF_DIR = '/run/systemd/system/{}.service.d'
+        fs.create_dir('/run/systemd/system')
+        feature = featured.Feature('diagnostic', {
+            'runtime_type': runtime_type,
+            'auto_restart': auto_restart,
+        })
+        with mock.patch.object(feature_handler, 'get_multiasic_feature_instances',
+                               return_value=(['diagnostic'], ['service'])):
+            feature_handler.update_systemd_config(feature, reload=False)
+
+        with open('/run/systemd/system/diagnostic.service.d/auto_restart.conf') as drop_in:
+            assert drop_in.read() == '[Service]\nRestart={}\n'.format(expected)
+
+    def test_runtime_change_refreshes_restart_policy(self):
+        feature_handler = featured.FeatureHandler.__new__(featured.FeatureHandler)
+        feature_handler._device_config = {}
+        feature_handler._device_running_config = {}
+        feature_handler._features_pending_update = set()
+        feature_handler._cached_config = {
+            'diagnostic': featured.Feature('diagnostic', {
+                'state': 'enabled', 'auto_restart': 'enabled',
+            }),
+        }
+        with mock.patch.object(feature_handler, 'update_systemd_config') as update:
+            feature_handler.handler('diagnostic', 'SET', {
+                'state': 'enabled', 'auto_restart': 'enabled', 'runtime_type': 'host',
+            })
+
+        update.assert_called_once()
+        assert update.call_args.args[0].runtime_type == 'host'
+        assert feature_handler._cached_config['diagnostic'].runtime_type == 'host'
 
     def test_update_systemd_config_logs_requested_and_written_restart(self):
         """Verify the log shows how auto_restart maps to the written systemd value."""
@@ -1634,6 +1678,40 @@ class TestAbsentFeature(TestCase):
         self.assertEqual('swss' in self.handler._features_pending_config, fail_reload)
         reloads = [c for c in self.run.call_args_list if c.args[0][2] == 'daemon-reload']
         self.assertEqual(len(reloads), 1)
+
+    @parameterized.expand([('update',), ('startup',)])
+    @patchfs
+    def test_identical_feature_update_retries_failed_policy_reload(self, path, fs):
+        fs.create_dir(featured.FeatureHandler.SYSTEMD_SYSTEM_DIR)
+        self.load_state = 'loaded'
+        self.config['runtime_type'] = 'host'
+        reloads = []
+        config_path = os.path.join(self.handler.SYSTEMD_SERVICE_CONF_DIR.format('swss'),
+                                   'auto_restart.conf')
+
+        def run_systemctl(cmd, **kwargs):
+            if cmd[2] == 'daemon-reload':
+                with open(config_path) as config_file:
+                    reloads.append(config_file.read())
+                if len(reloads) == 1:
+                    raise subprocess.CalledProcessError(1, cmd, stderr='reload failed')
+            return subprocess.CompletedProcess(cmd, 0, stdout='', stderr='')
+
+        self.run.side_effect = run_systemctl
+        if path == 'startup':
+            self.handler.sync_state_field({'swss': self.config})
+        else:
+            self.config['state'] = 'enabled'
+            self.handler._cached_config['swss'] = featured.Feature(
+                'swss', dict(self.config, auto_restart='disabled'))
+            self.handler.handler('swss', 'SET', self.config)
+
+        self.assertIn('swss', self.handler._features_pending_config)
+        self.handler.handler('swss', 'SET', self.config)
+        self.handler.handler('swss', 'SET', self.config)
+
+        self.assertEqual(reloads, ['[Service]\nRestart=on-failure\n'] * 2)
+        self.assertNotIn('swss', self.handler._features_pending_config)
 
     @patchfs
     def test_partial_instance_config_is_applied_before_enable(self, fs):
