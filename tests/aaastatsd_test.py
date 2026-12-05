@@ -48,6 +48,38 @@ def test_stats_path_accepts_server_address():
     assert aaastatsd.radius_stats_file_path('2001:db8::1') == expected
 
 
+def test_redis_connections_authenticate_only_the_counters_writer(tmp_path):
+    config_db = mock.Mock()
+    config_db.get_table.return_value = {}
+    subscriber = mock.Mock()
+    writer = mock.Mock(COUNTERS_DB='COUNTERS_DB')
+    server = '192.0.2.1'
+    (tmp_path / server).write_text('4 5\n')
+
+    with mock.patch.object(aaastatsd, 'ConfigDBConnector',
+                           side_effect=[config_db, subscriber, writer]) as connector, \
+            mock.patch.object(aaastatsd.RadiusCountersDbMon, 'start'), \
+            mock.patch.object(aaastatsd, 'RadiusStatsFileMon'), \
+            mock.patch.object(aaastatsd, 'RADIUS_PAM_AUTH_CONF_STATS_DIR', str(tmp_path) + os.path.sep):
+        daemon = aaastatsd.AAAStatsDaemon()
+        daemon.radiusstats.dbmon_thread.run()
+        daemon.radiusstats.radius_global['statistics'] = 'True'
+        daemon.radiusstats.handle_update(server)
+
+    assert connector.call_args_list == [
+        mock.call(use_unix_socket_path=True),
+        mock.call(use_unix_socket_path=True),
+        mock.call(use_unix_socket_path=True, authenticate=True),
+    ]
+    config_db.connect.assert_called_once_with(wait_for_init=True, retry_on=True)
+    subscriber.db_connect.assert_called_once_with('COUNTERS_DB', wait_for_init=False, retry_on=True)
+    subscriber.subscribe.assert_called_once_with('RADIUS', mock.ANY)
+    subscriber.listen.assert_called_once_with()
+    writer.db_connect.assert_called_once_with('COUNTERS_DB', wait_for_init=False, retry_on=False)
+    writer.set_entry.assert_called_once_with('RADIUS_SERVER_STATS', server, mock.ANY)
+    writer.close.assert_called_once_with('COUNTERS_DB')
+
+
 @pytest.mark.parametrize('method_name', ['create_file', 'handle_update'])
 def test_invalid_server_name_does_not_access_file(method_name):
     radius_stats = aaastatsd.RadiusStatistics.__new__(aaastatsd.RadiusStatistics)

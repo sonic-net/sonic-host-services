@@ -1784,10 +1784,10 @@ class NsMockDBConnector(MockDBConnector):
     fail_appl_db_ns = set()
     dead_ns = set()
 
-    def __init__(self, db, val, tcpFlag=False, name=None):
+    def __init__(self, db, val, tcpFlag=False, name=None, authenticate=False):
         if db == featured.APPL_DB and name in NsMockDBConnector.fail_appl_db_ns:
             raise RuntimeError("simulated APPL_DB connect failure for {}".format(name))
-        super().__init__(db, val, tcpFlag, name)
+        super().__init__(db, val, tcpFlag, name, authenticate)
         self.ns = name or ''
 
 
@@ -1905,11 +1905,20 @@ class TestFeatureDaemonMultiAsic(TestCase):
             self._daemon()
 
         self.assertEqual(connector.call_args_list, [
-            call(use_unix_socket_path=True),
-            call(use_unix_socket_path=True, namespace='asic0'),
-            call(use_unix_socket_path=True, namespace='asic1'),
-            call(use_unix_socket_path=True, namespace='asic2'),
+            call(use_unix_socket_path=True, authenticate=True),
+            call(use_unix_socket_path=True, authenticate=True, namespace='asic0'),
+            call(use_unix_socket_path=True, authenticate=True, namespace='asic1'),
+            call(use_unix_socket_path=True, authenticate=True, namespace='asic2'),
         ])
+
+    def test_runtime_metadata_uses_the_loaded_localhost_entry(self, *_):
+        localhost = MockConfigDb.CONFIG_DB['DEVICE_METADATA']['localhost']
+        localhost.update({'platform': 'test-platform', 'hwsku': 'test-sku'})
+
+        with mock.patch.object(device_info, 'get_device_runtime_metadata', return_value={}) as runtime_metadata:
+            self._daemon()
+
+        runtime_metadata.assert_called_once_with(device_metadata=localhost)
 
     @staticmethod
     def _run(daemon, init_time=None):
