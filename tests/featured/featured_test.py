@@ -1911,6 +1911,15 @@ class TestFeatureDaemonMultiAsic(TestCase):
             call(use_unix_socket_path=True, authenticate=True, namespace='asic2'),
         ])
 
+    def test_runtime_metadata_uses_the_loaded_localhost_entry(self, *_):
+        localhost = MockConfigDb.CONFIG_DB['DEVICE_METADATA']['localhost']
+        localhost.update({'platform': 'test-platform', 'hwsku': 'test-sku'})
+
+        with mock.patch.object(device_info, 'get_device_runtime_metadata', return_value={}) as runtime_metadata:
+            self._daemon()
+
+        runtime_metadata.assert_called_once_with(device_metadata=localhost)
+
     @staticmethod
     def _run(daemon, init_time=None):
         """Drive start() until the event queue is empty; return (release mock, systemctl cmds)."""
