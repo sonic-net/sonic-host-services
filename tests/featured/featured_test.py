@@ -1918,7 +1918,7 @@ class TestFeatureDaemonMultiAsic(TestCase):
         with mock.patch.object(device_info, 'get_device_runtime_metadata', return_value={}) as runtime_metadata:
             self._daemon()
 
-        runtime_metadata.assert_called_once_with(device_metadata=localhost)
+        runtime_metadata.assert_called_once_with(localhost_metadata=localhost)
 
     @staticmethod
     def _run(daemon, init_time=None):
