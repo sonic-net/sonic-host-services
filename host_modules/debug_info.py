@@ -65,6 +65,8 @@ class DebugArtifactCollector(host_service.HostModule):
     try:
       if os.fstat(descriptor).st_uid != os.geteuid():
         raise PermissionError("Artifact directory has an unexpected owner")
+      # Validated directory: owner-only traversal requires execute permission.
+      # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
       os.fchmod(descriptor, 0o700)
     finally:
       os.close(descriptor)
