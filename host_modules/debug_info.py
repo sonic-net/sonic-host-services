@@ -15,8 +15,10 @@ from datetime import datetime
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 
 from host_modules import host_service
@@ -51,6 +53,21 @@ class DebugArtifactCollector(host_service.HostModule):
     self._hostname = DEFAULT_HOSTNAME
     self._board_type = ""
     super(DebugArtifactCollector, self).__init__(mod_name)
+
+  @staticmethod
+  def _prepare_artifact_directory(directory):
+    """Keep diagnostic storage private and reject substituted directories."""
+    try:
+      os.mkdir(directory, mode=0o700)
+    except FileExistsError:
+      pass
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+      if os.fstat(descriptor).st_uid != os.geteuid():
+        raise PermissionError("Artifact directory has an unexpected owner")
+      os.fchmod(descriptor, 0o700)
+    finally:
+      os.close(descriptor)
 
   @staticmethod
   def _run_command(cmd: str, timeout: int = 20):
@@ -197,9 +214,8 @@ class DebugArtifactCollector(host_service.HostModule):
           f"Not saving artifacts to persistent storage")
       return
     
-    os.makedirs(NONVOLATILE_ARTIFACT_DIR, exist_ok=True)
-
     try:
+      DebugArtifactCollector._prepare_artifact_directory(NONVOLATILE_ARTIFACT_DIR)
       shutil.copy(host_artifact_name, os.path.join(NONVOLATILE_ARTIFACT_DIR, artifact_name))
     except Exception as e:
       logger.warning(f"fail to copy artifact to persistent storage: {e}")
@@ -287,12 +303,16 @@ class DebugArtifactCollector(host_service.HostModule):
         PERSISTENT_STORAGE_KEY) if PERSISTENT_STORAGE_KEY in request else False
     
     dir_name = hostname + "_" + timestamp
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", dir_name) is None:
+      return 1, "Invalid artifact directory name"
     artifact_dir_host = os.path.join(ARTIFACT_DIR, dir_name, ARTIFACT_DIR_HOST)
     db_artifact_dir = os.path.join(ARTIFACT_DIR, dir_name, DB_ARTIFACT_DIR)
 
     # Prepare directories
     try:
-      os.makedirs(artifact_dir_host, exist_ok=True)
+      DebugArtifactCollector._prepare_artifact_directory(ARTIFACT_DIR)
+      os.mkdir(os.path.join(ARTIFACT_DIR, dir_name), mode=0o700)
+      os.mkdir(artifact_dir_host, mode=0o700)
     except Exception as e:
       logger.warning(f"collect_artifacts: failed to create artifact directory {artifact_dir_host}: {e}")
       return 1, str(e)
@@ -336,6 +356,15 @@ class DebugArtifactCollector(host_service.HostModule):
 
     artifact_name = dir_name + ".tar.gz"
     host_artifact_name = ARTIFACT_DIR + "/" + artifact_name
+    try:
+      descriptor = os.open(
+          host_artifact_name,
+          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+          0o600)
+      os.close(descriptor)
+    except OSError as error:
+      logger.warning(f"collect_artifacts: failed to create archive: {error}")
+      return 1, str(error)
 
     cmd = ("tar -C " + ARTIFACT_DIR + " -zcvf " + host_artifact_name + " " +
            dir_name)
@@ -384,13 +413,28 @@ class DebugArtifactCollector(host_service.HostModule):
   @host_service.method(
       host_service.bus_name(MOD_NAME), in_signature="as", out_signature="is")
   def ack(self, options):
-    # The artifact name in container has a different prefix. Convert it to the
-    # host.
+    """Delete a regular artifact directly beneath the diagnostic directory."""
     if isinstance(options, str):
         options = [options]
-    artifact = ARTIFACT_DIR + options[0].removeprefix(ARTIFACT_DIR)
+    if (not isinstance(options, (list, tuple)) or len(options) != 1
+        or not isinstance(options[0], str) or "\0" in options[0]):
+      return 1, "Invalid artifact path"
+    artifact = os.path.normpath(options[0])
+    if (not os.path.isabs(artifact)
+        or os.path.dirname(artifact) != os.path.abspath(ARTIFACT_DIR)):
+      return 1, "Invalid artifact path"
     try:
-      os.remove(artifact)
+      directory = os.open(
+          ARTIFACT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+      try:
+        if os.fstat(directory).st_uid != os.geteuid():
+          raise PermissionError("Artifact directory has an unexpected owner")
+        name = os.path.basename(artifact)
+        if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+          return 1, "Invalid artifact file"
+        os.unlink(name, dir_fd=directory)
+      finally:
+        os.close(directory)
     except FileNotFoundError:
       return 1, "Artifact file not found: " + str(artifact)
     except PermissionError:
