@@ -605,7 +605,7 @@ class AaaCfg(object):
         if not modify_conf:
             return
 
-        syslog.syslog(syslog.LOG_INFO, 'RADIUS IP change - key:{}, current server info {}'.format(key, self.radius_servers))
+        syslog.syslog(syslog.LOG_INFO, 'RADIUS IP change - key:{}'.format(key))
         self.modify_conf_file()
 
     def handle_radius_nas_ip_chg(self, key):
@@ -620,7 +620,7 @@ class AaaCfg(object):
         if not modify_conf:
             return
 
-        syslog.syslog(syslog.LOG_INFO, 'RADIUS (NAS) IP change - key:{}, current global info {}'.format(key, self.radius_global))
+        syslog.syslog(syslog.LOG_INFO, 'RADIUS (NAS) IP change - key:{}'.format(key))
         self.modify_conf_file()
 
     def radius_global_update(self, key, data, modify_conf=True):
