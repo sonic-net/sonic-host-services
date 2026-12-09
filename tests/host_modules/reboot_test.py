@@ -630,6 +630,7 @@ class TestReboot(object):
     def test_execute_reboot_fail_halt_timeout(self, caplog):
         with (
             mock.patch("reboot._run_command") as mock_run_command,
+            mock.patch("time.monotonic") as mock_monotonic,
             mock.patch("time.sleep") as mock_sleep,
             mock.patch("time.time", return_value=TIME),
             mock.patch("reboot.time.monotonic", side_effect=[0, 0, 5]),
@@ -639,6 +640,7 @@ class TestReboot(object):
             mock.patch("reboot.get_halt_services_timeout", return_value=5),
             caplog.at_level(logging.ERROR),
         ):
+            mock_monotonic.side_effect = [0, 0, HALT_TIMEOUT]
             mock_run_command.return_value = (0, ["stdout: execute halt reboot"], ["stderror: execute halt reboot"])
             self.reboot_module.execute_reboot(REBOOT_METHOD_HALT_BOOT_ENUM)
             mock_run_command.assert_called_once_with("sudo reboot -p")
