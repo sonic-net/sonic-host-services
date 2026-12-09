@@ -1,3 +1,4 @@
+import errno
 import importlib.util
 import os
 from pathlib import Path
@@ -144,6 +145,68 @@ def test_collection_rejects_existing_staging_entry(debug_info, monkeypatch, tmp_
     commands.assert_not_called()
     collector._collect_host_files.assert_not_called()
     assert list(target.iterdir()) == []
+
+
+@pytest.mark.parametrize("archive_exists", [False, True])
+def test_archive_creation_failure_removes_only_current_staging(debug_info, monkeypatch, archive_exists):
+    root = Path(debug_info.ARTIFACT_DIR)
+    root.mkdir(mode=0o700)
+    retained = root / "other_collection"
+    retained.mkdir()
+    (retained / "log").write_bytes(b"retained")
+    archive = root / "fixture_20261208.tar.gz"
+    if archive_exists:
+        archive.write_bytes(b"existing archive")
+    original_open = os.open
+
+    def open_archive(path, flags, *args, **kwargs):
+        if os.fspath(path) == str(archive) and flags & os.O_CREAT and not archive_exists:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original_open(path, flags, *args, **kwargs)
+
+    def collect_host_files(directory):
+        (Path(directory) / "log").write_bytes(b"collected log")
+
+    collector = debug_info.DebugArtifactCollector
+    commands = mock.Mock(return_value=(0, "", ""))
+    monkeypatch.setattr(collector, "_collect_host_files", collect_host_files)
+    monkeypatch.setattr(collector, "_collect_teamdctl_data", mock.Mock())
+    monkeypatch.setattr(collector, "_run_command", commands)
+    monkeypatch.setattr(debug_info.os, "open", open_archive)
+
+    rc, message = collector.collect_artifacts("{}", "20261208", "", "fixture")
+
+    assert rc == 1
+    assert ("File exists" if archive_exists else "No space left on device") in message
+    assert not (root / "fixture_20261208").exists()
+    assert (retained / "log").read_bytes() == b"retained"
+    assert not any(call.args[0].startswith("tar ") for call in commands.call_args_list)
+    if archive_exists:
+        assert archive.read_bytes() == b"existing archive"
+    else:
+        assert not archive.exists()
+
+
+def test_archive_creation_failure_reports_cleanup_failure(debug_info, monkeypatch, caplog):
+    collector = debug_info.DebugArtifactCollector
+    original_open = os.open
+
+    def open_archive(path, flags, *args, **kwargs):
+        if flags & os.O_CREAT:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(collector, "_collect_host_files", mock.Mock())
+    monkeypatch.setattr(collector, "_collect_teamdctl_data", mock.Mock())
+    monkeypatch.setattr(collector, "_run_command", mock.Mock(return_value=(0, "", "")))
+    monkeypatch.setattr(debug_info.os, "open", open_archive)
+    monkeypatch.setattr(debug_info.shutil, "rmtree", mock.Mock(side_effect=PermissionError("cleanup denied")))
+
+    rc, message = collector.collect_artifacts("{}", "20261208", "", "fixture")
+
+    assert rc == 1
+    assert "No space left on device" in message
+    assert "failed to remove staging directory: cleanup denied" in caplog.text
 
 
 def test_persistent_artifact_storage_is_private(debug_info, monkeypatch, tmp_path):

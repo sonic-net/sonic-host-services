@@ -364,6 +364,10 @@ class DebugArtifactCollector(host_service.HostModule):
       os.close(descriptor)
     except OSError as error:
       logger.warning(f"collect_artifacts: failed to create archive: {error}")
+      try:
+        shutil.rmtree(os.path.join(ARTIFACT_DIR, dir_name))
+      except OSError as cleanup_error:
+        logger.warning(f"collect_artifacts: failed to remove staging directory: {cleanup_error}")
       return 1, str(error)
 
     cmd = ("tar -C " + ARTIFACT_DIR + " -zcvf " + host_artifact_name + " " +
