@@ -72,23 +72,24 @@ class DebugArtifactCollector(host_service.HostModule):
       os.close(descriptor)
 
   @staticmethod
-  def _run_command(cmd: str, timeout: int = 20):
-    """
-    Modified to handle shell redirection logic in Python
-    to avoid shell=True security risks.
-    """
-    # Check if the command has redirection (e.g., 'command > file')
-    if " > " in cmd or " >> " in cmd:
-      append = " >> " in cmd
-      parts = cmd.split(" >> " if append else " > ")
-      actual_cmd = shlex.split(parts[0])
-      out_file = parts[1].strip()
+  def _run_command(cmd: str | list[str], timeout: int = 20, *,
+                   output_file: str | None = None):
+    """Run a command and handle stdout redirection without a shell."""
+    mode = "w"
+    if isinstance(cmd, str):
+      if " > " in cmd or " >> " in cmd:
+        append = " >> " in cmd
+        parts = cmd.split(" >> " if append else " > ")
+        cmd = parts[0]
+        output_file = parts[1].strip()
+        mode = "a" if append else "w"
+      cmd = shlex.split(cmd)
 
-      mode = "a" if append else "w"
+    if output_file is not None:
       try:
-        with open(out_file, mode) as f:
+        with open(output_file, mode) as f:
           proc = subprocess.Popen(
-            actual_cmd,
+            cmd,
             stdout=f, # Redirect stdout to file directly
             stderr=subprocess.PIPE,
             shell=False, # Semgrep safe
@@ -101,7 +102,7 @@ class DebugArtifactCollector(host_service.HostModule):
 
     # Standard command without redirection
     proc = subprocess.Popen(
-        shlex.split(cmd),
+        cmd,
         shell=False, # Semgrep safe
         text=True,
         stdout=subprocess.PIPE,
@@ -293,8 +294,6 @@ class DebugArtifactCollector(host_service.HostModule):
         'sonic-db-dump -t unix_socket -n ASIC_DB -y > {}/asic_db.json'),
         ('docker exec -i database '
         'sonic-db-dump -t unix_socket -n CONFIG_DB -y > {}/config_db.json'),
-        ('docker exec -i database '
-        'redis-cli -s /var/run/redis/redis.sock -n 1 hgetall VIDTORID > {}/vidtorid.txt'),
     ]
     try:
       request = json.loads(req)
@@ -350,6 +349,19 @@ class DebugArtifactCollector(host_service.HostModule):
         if rc != 0:
           # Continue the artifact collection in case of error.
           logger.warning(f"fail to execute command {cmd}, error:{err}")
+
+      try:
+        socket_path = swsscommon.SonicDBConfig.getDbSock("ASIC_DB")
+        db_id = swsscommon.SonicDBConfig.getDbId("ASIC_DB")
+      except Exception as e:
+        logger.warning("Failed to look up ASIC_DB for vidtorid.txt: %s", e)
+      else:
+        rc, _, err = DebugArtifactCollector._run_command(
+            ["docker", "exec", "-i", "database", "redis-cli", "-s", socket_path,
+             "-n", str(db_id), "hgetall", "VIDTORID"],
+            timeout=60, output_file=os.path.join(db_artifact_dir, "vidtorid.txt"))
+        if rc != 0:
+          logger.warning("Failed to collect vidtorid.txt: %s", err)
 
     # Collect counter artifacts at the end of the collection.
     if log_level == ARTIFACT_LEVEL_CRITICAL or log_level == ARTIFACT_LEVEL_ALL:
