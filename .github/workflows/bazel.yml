@@ -1,0 +1,49 @@
+name: Native Bazel host services
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  native-amd64:
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie-20260918
+    steps:
+      - name: Install host build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates git python3 tar
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab # 0.19.2
+        with:
+          bazelisk-version: 1.29.0
+      - name: Verify the native SDK
+        run: |
+          test "$(bazel --version)" = "bazel 8.5.1"
+          test "$(uname -m)" = x86_64
+      - name: Verify installation and Common FFI interfaces
+        run: |
+          mkdir -p ci-artifacts
+          bazel test --jobs=4 --build_event_json_file=ci-artifacts/bazel.bep.json \
+            //:installation_test //crates/procdockerstatsd-rs:locked_ffi_test \
+            //:sonic-host-services.runtime_metadata \
+            //:sonic-host-services-data.runtime_metadata \
+            //:sonic-host-services-rs.runtime_metadata
+          bazel build --jobs=4 --//:enable_host_service_on_start=false \
+            //:sonic-host-services-data.runtime_metadata
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: host-services-native-amd64
+          path: |
+            ci-artifacts/
+            bazel-testlogs/installation_test/
+            bazel-testlogs/crates/procdockerstatsd-rs/locked_ffi_test/

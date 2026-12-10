@@ -57,7 +57,7 @@ setup(
         'systemd-python',
         'Jinja2>=2.10',
         'PyGObject',
-        'pycairo==1.26.1',
+        'pycairo==1.29.2',
         'psutil'
     ] + sonic_dependencies,
     setup_requires = [
