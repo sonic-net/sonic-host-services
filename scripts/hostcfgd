@@ -91,6 +91,7 @@ LIMITS_CONF = "/etc/security/limits.conf"
 TACPLUS_SERVER_PASSKEY_DEFAULT = ""
 TACPLUS_SERVER_TIMEOUT_DEFAULT = "5"
 TACPLUS_SERVER_AUTH_TYPE_DEFAULT = "pap"
+TACPLUS_TRACEID_AUTHORIZATION_DEFAULT = False
 
 # RADIUS
 RADIUS_SERVER_AUTH_PORT_DEFAULT = "1812"
@@ -178,7 +179,7 @@ def radius_server_entry_valid(server):
 # FIPS
 FIPS_CONFIG_FILE = '/etc/sonic/fips.json'
 OPENSSL_FIPS_CONFIG_FILE = '/etc/fips/fips_enable'
-DEFAULT_FIPS_RESTART_SERVICES = ['ssh', 'telemetry.service', 'restapi']
+DEFAULT_FIPS_RESTART_SERVICES = ['ssh', 'telemetry.service', 'gnmi.service', 'restapi']
 
 # MISC Constants
 CFG_DB = "CONFIG_DB"
@@ -221,7 +222,7 @@ def run_cmd_pipe(cmd0, cmd1, cmd2, log_err=True, raise_exception=False):
 def run_cmd_output(cmd, log_err=True, raise_exception=False):
     output = ''
     try:
-        output = subprocess.check_output(cmd)
+        output = subprocess.run(cmd, stdout=subprocess.PIPE, check=raise_exception).stdout
     except Exception as err:
         if log_err:
             syslog.syslog(syslog.LOG_ERR, "{} - failed: return code - {}, output:\n{}, err: {}"
@@ -461,7 +462,8 @@ class AaaCfg(object):
         self.tacplus_global_default = {
             'auth_type': TACPLUS_SERVER_AUTH_TYPE_DEFAULT,
             'timeout': TACPLUS_SERVER_TIMEOUT_DEFAULT,
-            'passkey': TACPLUS_SERVER_PASSKEY_DEFAULT
+            'passkey': TACPLUS_SERVER_PASSKEY_DEFAULT,
+            'traceid_authorization': TACPLUS_TRACEID_AUTHORIZATION_DEFAULT
         }
         self.tacplus_global = {}
         self.tacplus_servers = {}
@@ -562,6 +564,8 @@ class AaaCfg(object):
     def tacacs_global_update(self, key, data, modify_conf=True):
         if key == 'global':
             self.tacplus_global = data
+            if 'traceid_authorization' in self.tacplus_global:
+                self.tacplus_global['traceid_authorization'] = is_true(self.tacplus_global['traceid_authorization'])
             if modify_conf:
                 self.modify_conf_file()
 
@@ -917,7 +921,8 @@ class AaaCfg(object):
                                         local_accounting=local_accounting_conf,
                                         tacacs_accounting=tacacs_accounting_conf,
                                         local_authorization=local_authorization_conf,
-                                        tacacs_authorization=tacacs_authorization_conf)
+                                        tacacs_authorization=tacacs_authorization_conf,
+                                        traceid_authorization=tacplus_global['traceid_authorization'])
         with open(NSS_TACPLUS_CONF, 'w') as f:
             f.write(nss_tacplus_conf)
 
@@ -1543,6 +1548,7 @@ class NtpCfg(object):
     3) Purpose of this daemon is to propagate runtime config changes in
        NTP, NTP_SERVER, NTP_KEY, and LOOPBACK_INTERFACE
     """
+    CHRONY_RESET_FAILED = ['systemctl', 'reset-failed', 'chrony']
     CHRONY_RESTART = ['systemctl', 'restart', 'chrony']
 
     def __init__(self):
@@ -1570,10 +1576,22 @@ class NtpCfg(object):
         # NTP config should be taken at boot-time by chrony
         # services.
         self.cache = {
-            'global': ntp_global_conf.get('global', {}),
-            'servers': ntp_server_conf,
-            'keys': ntp_key_conf
+            'global': copy.deepcopy(ntp_global_conf.get('global', {})),
+            'servers': copy.deepcopy(ntp_server_conf),
+            'keys': copy.deepcopy(ntp_key_conf)
         }
+
+        current_config_hash = run_cmd_output(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], log_err=False)
+        run_cmd(['/usr/bin/chrony-config.sh'])
+        new_config_hash = run_cmd_output(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], log_err=False)
+        if current_config_hash.strip() != new_config_hash.strip():
+            # There's some config diff, restart Chrony
+            try:
+                run_cmd(self.CHRONY_RESET_FAILED, True, True)
+                run_cmd(self.CHRONY_RESTART, True, True)
+            except Exception:
+                syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
+                                              'chrony service')
 
     def handle_ntp_source_intf_chg(self, intf_name):
         # If no ntp server configured, do nothing. Source interface will be
@@ -1588,6 +1606,7 @@ class NtpCfg(object):
 
         # Just restart chrony
         try:
+            run_cmd(self.CHRONY_RESET_FAILED, True, True)
             run_cmd(self.CHRONY_RESTART, True, True)
         except Exception:
             syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
@@ -1620,6 +1639,7 @@ class NtpCfg(object):
 
         # Restarting the service
         try:
+            run_cmd(self.CHRONY_RESET_FAILED, True, True)
             run_cmd(self.CHRONY_RESTART, True, True)
         except Exception:
             syslog.syslog(syslog.LOG_ERR, f'NtpCfg: Failed to restart chrony'
@@ -1627,7 +1647,7 @@ class NtpCfg(object):
             return
 
         # Update the Local Cache
-        self.cache[key] = data
+        self.cache[key] = copy.deepcopy(data)
 
     def ntp_srv_key_update(self, ntp_servers: dict, ntp_keys: dict):
         """Update NTP server/key configuration
@@ -1661,15 +1681,16 @@ class NtpCfg(object):
 
         # Restarting the service
         try:
+            run_cmd(self.CHRONY_RESET_FAILED, True, True)
             run_cmd(self.CHRONY_RESTART, True, True)
         except Exception:
-            syslog.syslog(syslog.LOG_ERR, f'NtpCfg: Failed to restart '
+            syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
                                           'chrony service')
             return
 
         # Updating the cache
-        self.cache['servers'] = ntp_servers
-        self.cache['keys'] = ntp_keys
+        self.cache['servers'] = copy.deepcopy(ntp_servers)
+        self.cache['keys'] = copy.deepcopy(ntp_keys)
 
 class PamLimitsCfg(object):
     """
@@ -1978,6 +1999,17 @@ class RSyslogCfg(object):
         syslog.syslog(syslog.LOG_INFO,
                       f'RSyslogCfg: Initial config: {self.cache}')
 
+        # Restarting rsyslog to make sure that there were no config
+        # changes between when it started and when we got here
+        try:
+            run_cmd(['systemctl', 'reset-failed', 'rsyslog-config',
+                     'rsyslog'], log_err=True, raise_exception=True)
+            run_cmd(['systemctl', 'restart', 'rsyslog-config'],
+                    log_err=True, raise_exception=True)
+        except Exception:
+            syslog.syslog(syslog.LOG_ERR,
+                          'RSyslogCfg: Failed to force-restart rsyslog service')
+
     def update_rsyslog_config(self, rsyslog_config, rsyslog_servers):
         """Apply remote syslog configuration
 
@@ -2001,7 +2033,7 @@ class RSyslogCfg(object):
                         log_err=True, raise_exception=True)
             except Exception:
                 syslog.syslog(syslog.LOG_ERR,
-                              f'RSyslogCfg: Failed to restart rsyslog service')
+                              'RSyslogCfg: Failed to restart rsyslog service')
                 return
 
         # Updating the cache

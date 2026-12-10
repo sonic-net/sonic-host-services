@@ -5,6 +5,7 @@ import json
 import shutil
 import os
 import sys
+import subprocess
 from swsscommon import swsscommon
 
 from parameterized import parameterized
@@ -32,7 +33,9 @@ hostcfgd.ConfigDBConnector = MockConfigDb
 hostcfgd.DBConnector = MockDBConnector
 hostcfgd.Table = mock.Mock()
 running_services = [{"unit":"ssh.service","load":"loaded","active":"active","sub":"running","description":"OpenBSD Secure Shell server"},
-            {"unit":"restapi.service","load":"loaded","active":"active","sub":"running","description":"SONiC Restful API Service"}]
+            {"unit":"restapi.service","load":"loaded","active":"active","sub":"running","description":"SONiC Restful API Service"},
+            {"unit":"telemetry.service","load":"loaded","active":"active","sub":"running","description":"Telemetry container"},
+            {"unit":"gnmi.service","load":"loaded","active":"active","sub":"running","description":"GNMI container"}]
 
 class TestHostcfgdFIPS(TestCase):
     """
@@ -65,7 +68,7 @@ class TestHostcfgdFIPS(TestCase):
 
     @mock.patch('sonic_installer.bootloader.get_bootloader', side_effect=[MockBootloader()])
     @mock.patch('syslog.syslog')
-    @mock.patch('subprocess.check_output', side_effect=[json.dumps(running_services)])
+    @mock.patch('subprocess.run', side_effect=[subprocess.CompletedProcess([], 0, stdout=json.dumps(running_services))])
     @mock.patch('subprocess.check_call')
     def test_hostcfgd_fips_enable(self, mock_check_call, mock_check_output, mock_syslog, mock_get_bootloader):
         with open(hostcfgd.PROC_CMDLINE, 'w') as f:
@@ -76,13 +79,15 @@ class TestHostcfgdFIPS(TestCase):
         host_config_daemon.fips_config_handler("FIPS", '', self.test_data)
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service ssh.')
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service restapi.')
+        mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service telemetry.service.')
+        mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service gnmi.service.')
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: skipped to configure the enforce option False, since the config has already been set.')
         mock_syslog.assert_called_with(original_syslog.LOG_DEBUG, 'FipsCfg: update fips option complete.')
         self.assert_fips_runtime_config()
 
     @mock.patch('sonic_installer.bootloader.get_bootloader', side_effect=[MockBootloader()])
     @mock.patch('syslog.syslog')
-    @mock.patch('subprocess.check_output', side_effect=[json.dumps(running_services)])
+    @mock.patch('subprocess.run', side_effect=[subprocess.CompletedProcess([], 0, stdout=json.dumps(running_services))])
     @mock.patch('subprocess.check_call')
     def test_hostcfgd_fips_disable(self, mock_check_call, mock_check_output, mock_syslog, mock_get_bootloader):
         with open(hostcfgd.PROC_CMDLINE, 'w') as f:
@@ -95,13 +100,15 @@ class TestHostcfgdFIPS(TestCase):
         host_config_daemon.fips_config_handler("FIPS", '', self.test_data)
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service ssh.')
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service restapi.')
+        mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service telemetry.service.')
+        mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service gnmi.service.')
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: skipped to configure the enforce option False, since the config has already been set.')
         mock_syslog.assert_called_with(original_syslog.LOG_DEBUG, 'FipsCfg: update fips option complete.')
         self.assert_fips_runtime_config('0')
 
     @mock.patch('sonic_installer.bootloader.get_bootloader', return_value=MockBootloader())
     @mock.patch('syslog.syslog')
-    @mock.patch('subprocess.check_output', side_effect=[json.dumps(running_services)])
+    @mock.patch('subprocess.run', side_effect=[subprocess.CompletedProcess([], 0, stdout=json.dumps(running_services))])
     @mock.patch('subprocess.check_call')
     def test_hostcfgd_fips_enforce(self, mock_check_call, mock_check_output, mock_syslog, mock_get_bootloader):
         with open(hostcfgd.PROC_CMDLINE, 'w') as f:
@@ -112,13 +119,15 @@ class TestHostcfgdFIPS(TestCase):
         host_config_daemon.fips_config_handler("FIPS", '', self.test_data)
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service ssh.')
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service restapi.')
+        mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service telemetry.service.')
+        mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: restart service gnmi.service.')
         mock_syslog.assert_any_call(original_syslog.LOG_INFO, 'FipsCfg: update the FIPS enforce option True.')
         mock_syslog.assert_called_with(original_syslog.LOG_DEBUG, 'FipsCfg: update fips option complete.')
         self.assert_fips_runtime_config()
 
     @mock.patch('sonic_installer.bootloader.get_bootloader', return_value=MockBootloader(True))
     @mock.patch('syslog.syslog')
-    @mock.patch('subprocess.check_output', side_effect=[json.dumps(running_services)])
+    @mock.patch('subprocess.run', side_effect=[subprocess.CompletedProcess([], 0, stdout=json.dumps(running_services))])
     @mock.patch('subprocess.check_call')
     def test_hostcfgd_fips_enforce_reconf(self, mock_check_call, mock_check_output, mock_syslog, mock_get_bootloader):
         with open(hostcfgd.PROC_CMDLINE, 'w') as f:

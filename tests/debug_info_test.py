@@ -127,8 +127,12 @@ class TestDebugArtifactCollector:
         assert "ready" in msg.lower()
     
     def test_ack_failure(self):
-        with mock.patch("debug_info.os.remove", side_effect=OSError("fail")):
-            rc, msg = self.debug_info_module.ack("/tmp/foo")
+        artifact = os.path.join(self.base_path, "fixture.tar.gz")
+        with open(artifact, "w") as fixture:
+            fixture.write("fixture")
+        with mock.patch("debug_info.ARTIFACT_DIR", self.base_path), \
+             mock.patch("debug_info.os.unlink", side_effect=OSError("fail")):
+            rc, msg = self.debug_info_module.ack(artifact)
             assert rc == 1
             assert "Failed to delete" in msg
     
