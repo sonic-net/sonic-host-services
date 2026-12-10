@@ -39,6 +39,12 @@ jobs:
             //:sonic-host-services-rs.runtime_metadata
           bazel build --jobs=4 --//:enable_host_service_on_start=false \
             //:sonic-host-services-data.runtime_metadata
+      - name: Check that Cargo.lock agrees with Cargo.toml
+        run: bazel run @sonic_build_infra//rust:cargo -- metadata --locked --format-version=1 --manifest-path "$PWD/Cargo.toml" >/dev/null
+      - name: Check that each Rust binary links one crate graph
+        run: bazel run @sonic_swss_common//tools/bazel/rust_graph:one_graph -- --hub host_services_crates //crates/procdockerstatsd-rs:daemon_binary //crates/procdockerstatsd-rs:locked_ffi_binary
+      - name: Check that Cargo.lock's Common rev is the Common module's commit
+        run: bazel run @sonic_swss_common//tools/bazel/rust_graph:common_rev -- .
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
