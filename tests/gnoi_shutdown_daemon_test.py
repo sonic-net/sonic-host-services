@@ -156,6 +156,7 @@ class TestGnoiShutdownDaemon(unittest.TestCase):
                 gnoi_shutdown_daemon.main()
 
         # Verify initialization
+        mock_config_db_connector_class.assert_called_once_with(use_unix_socket_path=True)
         mock_db_connect.assert_has_calls([call("STATE_DB", use_tcp=False, authenticate=True), call("CONFIG_DB", use_tcp=False)])
         mock_gnoi_reboot_handler.assert_called_with(mock_state_db, mock_config_db, mock_chassis)
 
