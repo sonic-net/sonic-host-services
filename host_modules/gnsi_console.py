@@ -1,9 +1,11 @@
 """gNSI console module used to manage console credentials"""
 
+import grp
 import json
 import os
-import shutil
 import logging
+import stat
+import tempfile
 
 from host_modules import host_service
 from utils.run_cmd import _run_command
@@ -33,7 +35,8 @@ class GnsiConsole(host_service.HostModule):
            state can be restored later using restore_checkpoint(). create_checkpoint() will be
            invoked when gNSI client starts the password change process."""
         try:
-            shutil.copy(PASSWD_FILE, PASSWD_FILE_CHECKPOINT_FILE)
+            with open(PASSWD_FILE, 'r') as password_file:
+                self._write_password_file(PASSWD_FILE_CHECKPOINT_FILE, password_file)
         except Exception as error:
             return 1, "Failed to create checkpoint with error: " + str(error)
         return 0, "Successfully created checkpoint"
@@ -98,44 +101,63 @@ class GnsiConsole(host_service.HostModule):
             logger.error("%s: The given user name: %s does not exist in the "
                              "password file" % (MOD_NAME, user_name))
 
+    def _write_password_file(self, path, password_file_content_list):
+        """Atomically write a root-owned password file with mode 0600."""
+        fd, staging_path = tempfile.mkstemp(
+            prefix='.' + os.path.basename(path) + '.',
+            dir=os.path.dirname(path))
+        try:
+            with os.fdopen(fd, 'w') as password_file:
+                fd = None
+                os.fchown(password_file.fileno(), 0, grp.getgrnam('shadow').gr_gid)
+                os.fchmod(password_file.fileno(), 0o600)
+                password_file.writelines(password_file_content_list)
+                password_file.flush()
+                os.fsync(password_file.fileno())
+            os.replace(staging_path, path)
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if os.path.lexists(staging_path):
+                os.remove(staging_path)
+
     def create_temp_passwd_file(self, password_file_content_list):
         """Writes the contents of password_file_content_list into a temporary
            file"""
         rc = 0
         output = ""
         try:
-            with open(PASSWD_FILE_TEMP, 'w') as f:
-                f.writelines(password_file_content_list)
-        except IOError as error:
+            self._write_password_file(PASSWD_FILE_TEMP, password_file_content_list)
+        except (OSError, KeyError) as error:
             rc = 1
             output = ("Failed to create temporary password file with error: "
                       + str(error))
 
-        # Remove temporary password file if it exists after failing to create
-        # this file with password_file_content_list
-        if rc and os.path.isfile(PASSWD_FILE_TEMP):
-            try:
-                os.remove(PASSWD_FILE_TEMP)
-            except Exception as error:
-                output += (" and also failed to remove temporary file "
-                           "created with error: " + str(error))
         return rc, output
 
     def update_password_file(self, given_password_file):
-        """Overwrites /etc/shadow with given_password_file through a move operation """
+        """Secure the given password file before atomically replacing shadow."""
         rc = 0
         output = "Successfully updated console passwords"
         try:
-            shutil.move(given_password_file, PASSWD_FILE)
+            fd = os.open(given_password_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                file_stat = os.fstat(fd)
+                if not stat.S_ISREG(file_stat.st_mode) or file_stat.st_nlink != 1:
+                    raise OSError("Password file must be a regular file with one link")
+                os.fchmod(fd, 0o600)
+                os.fchown(fd, 0, grp.getgrnam('shadow').gr_gid)
+            finally:
+                os.close(fd)
+            os.replace(given_password_file, PASSWD_FILE)
         except Exception as error:
             rc = 1
             output = ("Failed to replace original password file with "
                       "given password file with error: "
                       + str(error))
 
-        # Remove given_password_file if it exists after failing to overwrite
-        # /etc/shadow with given_password_file
-        if rc and os.path.isfile(given_password_file):
+        # Retain a checkpoint on failure so restoration can be retried.
+        if rc and given_password_file == PASSWD_FILE_TEMP and os.path.isfile(given_password_file):
             try:
                 os.remove(given_password_file)
             except Exception as error:
