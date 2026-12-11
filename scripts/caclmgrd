@@ -45,6 +45,14 @@ def _ip_prefix_in_key(key):
 
 
 def get_ipv4_networks_from_interface_table(table, intf_name):
+    return get_networks_from_interface_table(table, intf_name, 4)
+
+
+def get_ipv6_networks_from_interface_table(table, intf_name):
+    return get_networks_from_interface_table(table, intf_name, 6)
+
+
+def get_networks_from_interface_table(table, intf_name, version):
 
     addresses = {}
     if table:
@@ -58,7 +66,7 @@ def get_ipv4_networks_from_interface_table(table, intf_name):
                 ip_ntwrk = ipaddress.ip_network(iface_cidr, strict=False)
                 ip_str = iface_cidr.split("/")[0]
                 ip_addr = ipaddress.ip_address(ip_str)
-                if isinstance(ip_ntwrk, ipaddress.IPv4Network) and isinstance(ip_addr, ipaddress.IPv4Address):
+                if ip_ntwrk.version == version and ip_addr.version == version:
                     addresses[ip_ntwrk] = ip_addr
 
     return addresses
@@ -82,6 +90,7 @@ class ControlPlaneAclManager(logger.Logger):
     CONFIG_MUX_CABLE = "MUX_CABLE"
     LOOPBACK_TABLE = "LOOPBACK_INTERFACE"
     VLAN_INTF_TABLE = "VLAN_INTERFACE"
+    SOC_IPV6_NAT_CHAIN = "CACL_SOC"
 
     ACL_TABLE_TYPE_CTRLPLANE = "CTRLPLANE"
 
@@ -490,50 +499,77 @@ class ControlPlaneAclManager(logger.Logger):
         return cmds
 
     def generate_fwd_traffic_from_host_to_soc(self, namespace, config_db_connector):
+        """SNAT host traffic to each active-active SoC, preferring its IPv4 endpoint."""
+        commands = []
+        if not self.DualToR:
+            return commands
 
-        fwd_dualtor_grpc_traffic_from_host_to_soc_cmds = []
-        if self.DualToR:
-            loopback_table = config_db_connector.get_table(self.LOOPBACK_TABLE)
-            loopback_name = 'Loopback3'
-            loopback_networks = get_ipv4_networks_from_interface_table(loopback_table, loopback_name)
-            if len(loopback_networks) == 0:
-                self.log_warning("Loopback 3 IP not available from DualToR active-active config")
-                return fwd_dualtor_grpc_traffic_from_host_to_soc_cmds
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        loopback_table = config_db_connector.get_table(self.LOOPBACK_TABLE)
+        vlan_table = config_db_connector.get_table(self.VLAN_INTF_TABLE)
+        mux_table = config_db_connector.get_table(self.CONFIG_MUX_CABLE)
+        families = (
+            ('soc_ipv4', 'iptables', ipaddress.IPv4Address, get_ipv4_networks_from_interface_table),
+            ('soc_ipv6', 'ip6tables', ipaddress.IPv6Address, get_ipv6_networks_from_interface_table),
+        )
+        for soc_field, tool, address_type, get_networks in families:
+            nat_prefix = prefix + [tool, '-t', 'nat']
+            chain = 'POSTROUTING'
+            if soc_field == 'soc_ipv6':
+                chain = self.SOC_IPV6_NAT_CHAIN
+                existing_rules = self.run_commands_pipe(nat_prefix + ['-S']).splitlines()
+                chain_exists = '-N {}'.format(chain) in existing_rules
+                if chain_exists:
+                    commands.append(nat_prefix + ['--flush', chain])
+                if not any(port.get('cable_type') == 'active-active' and
+                           'soc_ipv4' not in port and port.get('soc_ipv6')
+                           for port in mux_table.values()):
+                    continue
 
-
-            loopback_address_vals = list(loopback_networks.values())
-
-            if not isinstance(loopback_address_vals[0], ipaddress.IPv4Address):
+            loopback_networks = get_networks(loopback_table, 'Loopback3')
+            if not loopback_networks:
+                self.log_warning("Loopback 3 {} not available from DualToR active-active config".format(soc_field))
+                continue
+            loopback_address = next(iter(loopback_networks.values()))
+            if not isinstance(loopback_address, address_type):
                 self.log_warning("Loopback 3 IP Network not available from DualToR active-active config")
-                return fwd_dualtor_grpc_traffic_from_host_to_soc_cmds
+                continue
+            vlan_networks = get_networks(vlan_table, 'Vlan')
+            if not vlan_networks:
+                self.log_warning("Vlan {} not available from DualToR active-active config".format(soc_field))
+                continue
 
-            loopback_address = loopback_address_vals[0]
-            vlan_name = 'Vlan'
-            vlan_table = config_db_connector.get_table(self.VLAN_INTF_TABLE)
-            vlan_networks = get_ipv4_networks_from_interface_table(vlan_table, vlan_name)
+            if soc_field == 'soc_ipv4':
+                commands.append(nat_prefix + ['--flush', chain])
 
-            if len(vlan_networks) == 0:
-                self.log_warning("Vlan IP not available from DualToR active-active config")
-                return fwd_dualtor_grpc_traffic_from_host_to_soc_cmds
+            rules = []
+            for port, config in mux_table.items():
+                selected_field = 'soc_ipv4' if 'soc_ipv4' in config else 'soc_ipv6'
+                if (config.get('cable_type') != 'active-active' or selected_field != soc_field or
+                        not config.get(soc_field)):
+                    continue
+                try:
+                    soc_address = ipaddress.ip_interface(config[soc_field]).ip
+                except ValueError:
+                    self.log_warning("Invalid {} on {}".format(soc_field, port))
+                    continue
+                if not isinstance(soc_address, address_type):
+                    self.log_warning("Incorrect address family for {} on {}".format(soc_field, port))
+                    continue
+                for ip_network, vlan_address in vlan_networks.items():
+                    if soc_address in ip_network:
+                        rules.append(nat_prefix + [
+                            '-A', chain, '--destination', str(soc_address), '--source', str(vlan_address),
+                            '-j', 'SNAT', '--to-source', str(loopback_address)])
 
-            fwd_dualtor_grpc_traffic_from_host_to_soc_cmds.append(self.iptables_cmd_ns_prefix[namespace] +
-                    ['iptables', '-t', 'nat', '--flush', 'POSTROUTING'])
+            if soc_field == 'soc_ipv6' and rules:
+                if not chain_exists:
+                    commands.append(nat_prefix + ['-N', chain])
+                if '-A POSTROUTING -j {}'.format(chain) not in existing_rules:
+                    commands.append(nat_prefix + ['-A', 'POSTROUTING', '-j', chain])
+            commands.extend(rules)
 
-            if loopback_address is not None:
-                mux_table = config_db_connector.get_table(self.CONFIG_MUX_CABLE)
-                mux_table_keys = mux_table.keys()
-                for key in mux_table_keys:
-                    kvp = mux_table.get(key)
-                    if 'cable_type' in kvp and kvp['cable_type'] == 'active-active':
-                        soc_ipv4_str = kvp['soc_ipv4'].split("/")[0]
-                        soc_ipv4_addr = ipaddress.ip_address(soc_ipv4_str)
-                        for ip_network, vlan_address in vlan_networks.items():
-                            # Only add the vlan source IP specific soc IP address to IPtables
-                            if soc_ipv4_addr in ip_network:
-                                fwd_dualtor_grpc_traffic_from_host_to_soc_cmds.append(self.iptables_cmd_ns_prefix[namespace] +
-                                         ['iptables', '-t', 'nat', '-A', 'POSTROUTING', '--destination', str(soc_ipv4_addr), '--source', str(vlan_address), '-j', 'SNAT', '--to-source', str(loopback_address)])
-
-        return fwd_dualtor_grpc_traffic_from_host_to_soc_cmds
+        return commands
 
 
     def generate_fwd_traffic_from_namespace_to_host_commands(self, namespace, acl_source_ip_map):
