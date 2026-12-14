@@ -181,6 +181,19 @@ class TestGnsiConsole(object):
                                                   "not exist in the password file"
                                                   % TEST_INVALID_USER)
 
+    def test_update_password_rejects_username_prefix(self):
+        records = [
+            "alice:synthetic-short:100:0:99999:7:::\n",
+            "alice_admin:synthetic-long:101:0:99999:7:::\n",
+        ]
+        original = records.copy()
+        with mock.patch("gnsi_console.logger.error") as log_error:
+            self.gnsi_console_module.update_password_if_user_found(
+                "ali", TEST_HASHED_PASSWORD, records)
+        assert records == original
+        log_error.assert_called_once_with(
+            "gnsi_console: The given user name: ali does not exist in the password file")
+
     def test_create_temp_passwd_file_success(self):
         with mock.patch.object(self.gnsi_console_module, "_write_password_file") as write_file:
             result = self.gnsi_console_module.create_temp_passwd_file(
@@ -369,6 +382,32 @@ class TestGnsiConsoleFiles:
         self.fchown.assert_any_call(mock.ANY, 0, shadow_gid)
         if os.geteuid() == 0:
             assert (metadata.st_uid, metadata.st_gid) == (0, shadow_gid)
+
+    @pytest.mark.parametrize("user_name", ["alice", "alice_admin"])
+    def test_rotation_updates_only_exact_username(self, user_name):
+        records = [
+            "alice_admin:synthetic-long:100:1:30:5:2:200:\n",
+            "alice:synthetic-short:99:2:40:6:3:300:\n",
+            TEST_OLD_PASSWORD_FILE_CONTENT[1],
+        ]
+        self.shadow.write_text("".join(records))
+        assert self.console.create_checkpoint([""])[0] == 0
+        request = json.dumps({
+            "ConsolePasswords": [{"name": user_name, "password": "synthetic-password"}]
+        })
+        with mock.patch.object(
+                self.console, "get_hashed_password", return_value="synthetic-hash") as hash_password:
+            assert self.console.set([request])[0] == 0
+        hash_password.assert_called_once_with("synthetic-password")
+        expected = [
+            user_name + ":synthetic-hash" + TRAILING_PASSWORD_INFO
+            if record.split(":", 1)[0] == user_name else record
+            for record in records
+        ]
+        assert self.shadow.read_text() == "".join(expected)
+        assert self.checkpoint.read_text() == "".join(records)
+        self.assert_private(self.shadow)
+        assert self.console.delete_checkpoint([""])[0] == 0
 
     @pytest.mark.parametrize("umask", [0o022, 0o000, 0o077])
     @pytest.mark.parametrize("initial_mode", [0o600, 0o644])

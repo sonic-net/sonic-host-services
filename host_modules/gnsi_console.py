@@ -92,7 +92,7 @@ class GnsiConsole(host_service.HostModule):
            password_file_content_list. Logs an error if user_name is not found"""
         found_user = False
         for index,each_line in enumerate(password_file_content_list):
-            if each_line.startswith(user_name):
+            if each_line.split(':', 1)[0] == user_name:
                 found_user = True
                 password_file_content_list[index] = (user_name + ":" +
                                                      user_password +
