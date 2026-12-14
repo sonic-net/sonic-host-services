@@ -23,7 +23,8 @@ unused_import_braces = 'warn'
 [workspace.dependencies]
 # System info and SONiC database
 sysinfo = "0.40.3"
-swss-common = { git = "https://github.com/sonic-net/sonic-swss-common", branch = "master" }
+# TODO(sonic-net/SONiC#2714 R3): the commit of the sonic-swss-common release; must match MODULE.bazel.
+swss-common = { git = "https://github.com/sonic-net/sonic-swss-common", rev = "4030922f776e6c431525fc81c656fb14531f3198" }
 
 # Regex and pattern matching
 regex = "1.13.1"

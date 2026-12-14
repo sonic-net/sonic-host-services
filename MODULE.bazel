@@ -7,10 +7,16 @@ bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "tar.bzl", version = "0.10.5.sonic.2")
 bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
-bazel_dep(name = "sonic-rust-deps", version = "0.0.5-4064a814e8530300a7acbad4a9aff0621e2fb98e", repo_name = "sonic_rust_deps")
 bazel_dep(name = "sonic-swss-common", version = "0.0.8-2a4ddd070edb719f2e969a880a5cfff711e64e72", repo_name = "sonic_swss_common")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
 bazel_dep(name = "rules_distroless", version = "0.9.4.sonic.26")
+
+# TODO(sonic-net/SONiC#2714 R3): replace with the sonic-swss-common release that has #1348.
+git_override(
+    module_name = "sonic-swss-common",
+    commit = "4030922f776e6c431525fc81c656fb14531f3198",
+    remote = "https://github.com/sonic-net/sonic-swss-common.git",
+)
 
 bazel_dep(name = "libnl3", version = "3.7.0.sonic.10", dev_dependency = True)
 bazel_dep(name = "libyang", version = "3.12.2.sonic.9", dev_dependency = True)
@@ -36,8 +42,29 @@ register_toolchains(
     dev_dependency = True,
 )
 
-# Rust dependencies and their generated lock are owned by sonic-rust-deps.
-# Common follows the buildimage Make gitlink, not the application Cargo.lock.
+# Rust crates come from this repository's Cargo.lock; Common's crate is compiled
+# here with the bindings from the sonic-swss-common module.
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "host_services_crates",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    platform_triples = [
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ],
+    use_legacy_rules_rust_platforms = True,
+)
+crate.annotation(
+    build_script_data = ["@sonic_swss_common//crates/swss-common:bindings.rs"],
+    build_script_env = {
+        "SWSS_COMMON_BINDINGS": "$(execpath @@sonic-swss-common+//crates/swss-common:bindings.rs)",
+    },
+    crate = "swss-common",
+    link_deps = ["@sonic_swss_common//:libswsscommon_shared"],
+    repositories = ["host_services_crates"],
+)
+use_repo(crate, sonic_rust_deps = "host_services_crates")
 
 # Common's public bindings producer requires the existing standalone bindgen toolchain.
 bindgen = use_extension("@rules_rs//rs:rules_rust_bindgen.bzl", "rules_rust_bindgen", dev_dependency = True)

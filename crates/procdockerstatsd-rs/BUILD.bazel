@@ -18,13 +18,14 @@ rust_binary(
         "-Cstrip=none",
     ],
     version = "1.0.0",
-    deps = ["@sonic_swss_common//crates/swss-common:swss_common"] + ["@sonic_rust_deps//:" + name for name in [
-        "sysinfo_0_40",
+    deps = ["@sonic_rust_deps//:" + name for name in [
+        "swss-common",
+        "sysinfo",
         "regex",
         "daemonize",
         "chrono",
         "libc",
-        "procfs_0_18",
+        "procfs",
         "tracing",
         "tracing-subscriber",
         "syslog-tracing",
@@ -47,9 +48,9 @@ rust_binary(
     edition = "2021",
     experimental_use_cc_common_link = 0,
     deps = [
-        "@sonic_swss_common//crates/swss-common:swss_common",
         "@sonic_rust_deps//:serde",
         "@sonic_rust_deps//:serde_json",
+        "@sonic_rust_deps//:swss-common",
     ],
 )
 
