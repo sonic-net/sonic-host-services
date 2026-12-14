@@ -1,6 +1,9 @@
 name: Native Bazel host services
 
 on:
+  merge_group:
+    types: [checks_requested]
+    branches: [master]
   pull_request:
   push:
     branches: [master]
@@ -10,6 +13,7 @@ permissions:
 
 jobs:
   native-amd64:
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 300 || 360 }}
     runs-on: ubuntu-24.04
     container:
       image: debian:trixie-20260918
@@ -47,3 +51,18 @@ jobs:
             ci-artifacts/
             bazel-testlogs/installation_test/
             bazel-testlogs/crates/procdockerstatsd-rs/locked_ffi_test/
+
+  queue-validation:
+    name: Bazel queue validation
+    if: ${{ always() && github.event_name == 'merge_group' }}
+    needs: [native-amd64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every Bazel job to succeed
+        env:
+          RESULT_NATIVE_AMD64: ${{ needs.native-amd64.result }}
+        run: |
+          for result in "$RESULT_NATIVE_AMD64"; do
+            test "$result" = success || exit 1
+          done
