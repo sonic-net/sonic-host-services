@@ -475,15 +475,12 @@ class FeatureHandler(object):
             True if all instance configs were written and any requested reload
             succeeded; False if a unit was skipped or the reload failed.
         """
-        # As per the current code(due to various dependencies) SWSS service stop/start also stops/starts the dependent services(syncd, teamd, bgpd etc)
-        # There is an issue seen of syncd service getting stopped twice upon a critical process crash in syncd service due to above reason.
-        # Also early start of syncd service has traffic impact on VOQ chassis.
-        # to fix the above issue, we are disabling the auto restart of syncd service as it will be started by swss service.
-        # This change can be extended to other dependent services as well in future and also on pizza box platforms.
-
-        device_type = self._device_config.get('DEVICE_METADATA', {}).get('localhost', {}).get('type')
+        # syncd and gbsyncd are restarted by swss, which flushes ASIC_DB before starting
+        # them. A systemd auto-restart brings syncd back before that flush, so it
+        # re-initializes from the previous run's ASIC_DB and fails. Leave the restart to
+        # swss on every device type.
         is_dependent_service = feature_config.name in ['syncd', 'gbsyncd']
-        if device_type == 'SpineRouter' and is_dependent_service:
+        if is_dependent_service:
             syslog.syslog(syslog.LOG_INFO, "Skipped setting Restart field in systemd for {}".format(feature_config.name))
             restart_field_str = "no"
         else:
