@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import copy
 import filecmp
 import shutil
 import os
@@ -44,6 +45,65 @@ class TestHostcfgdRADIUS(TestCase):
     def run_diff(self, file1, file2):
         _, output = getstatusoutput_noshell(['diff', '-ur', file1, file2])
         return output
+
+    @parameterized.expand([
+        ('global_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {'src_intf': 'Ethernet0'},
+         [{}, {}], True),
+        ('server_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {},
+         [{'src_intf': 'Ethernet0'}, {'src_intf': 'Ethernet4'}], True),
+        ('unrelated_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet8', '192.0.2.1/24'), {'src_intf': 'Ethernet0'},
+         [{'src_intf': 'Ethernet4'}, {}], False),
+        ('no_source', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {}, [{}, {}], False),
+        ('empty_servers', 'handle_radius_source_intf_ip_chg',
+         ('Ethernet0', '192.0.2.1/24'), {}, [], False),
+        ('default_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [{}, {}], True),
+        ('mixed_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [{'nas_ip': '192.0.2.10'}, {}], True),
+        ('global_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {'nas_ip': '192.0.2.10'}, [{}, {}], False),
+        ('server_nas', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [{'nas_ip': '192.0.2.10'},
+                      {'nas_ip': '192.0.2.11'}], False),
+        ('empty_nas_servers', 'handle_radius_nas_ip_chg',
+         'eth0', {}, [], False),
+    ])
+    def test_radius_interface_logs_exclude_secrets(
+            self, _, handler, key, global_options, server_options, should_update):
+        aaa = hostcfgd.AaaCfg(None)
+        aaa.radius_global = dict(global_options, passkey='synthetic-global-secret')
+        aaa.radius_servers = {
+            '192.0.2.{}'.format(index + 20): dict(
+                options, passkey='synthetic-server-secret-{}'.format(index))
+            for index, options in enumerate(server_options)
+        }
+        original_global = copy.deepcopy(aaa.radius_global)
+        original_servers = copy.deepcopy(aaa.radius_servers)
+        secrets = [aaa.radius_global['passkey']] + [
+            server['passkey'] for server in aaa.radius_servers.values()
+        ]
+
+        with mock.patch.object(aaa, 'modify_conf_file') as modify_conf, \
+                mock.patch.object(hostcfgd.syslog, 'syslog') as log:
+            getattr(aaa, handler)(key)
+
+        if should_update:
+            modify_conf.assert_called_once_with()
+            log.assert_called_once()
+            self.assertEqual(log.call_args[0][0], hostcfgd.syslog.LOG_INFO)
+            self.assertIn(str(key), log.call_args[0][1])
+        else:
+            modify_conf.assert_not_called()
+            log.assert_not_called()
+        for entry in log.call_args_list:
+            for secret in secrets:
+                self.assertNotIn(secret, str(entry))
+        self.assertEqual(aaa.radius_global, original_global)
+        self.assertEqual(aaa.radius_servers, original_servers)
 
     @parameterized.expand([
         ('ipv4', {'ip': '192.0.2.1', 'auth_port': '1812'}, True),

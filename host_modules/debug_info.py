@@ -15,8 +15,10 @@ from datetime import datetime
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 
 from host_modules import host_service
@@ -53,23 +55,41 @@ class DebugArtifactCollector(host_service.HostModule):
     super(DebugArtifactCollector, self).__init__(mod_name)
 
   @staticmethod
-  def _run_command(cmd: str, timeout: int = 20):
-    """
-    Modified to handle shell redirection logic in Python
-    to avoid shell=True security risks.
-    """
-    # Check if the command has redirection (e.g., 'command > file')
-    if " > " in cmd or " >> " in cmd:
-      append = " >> " in cmd
-      parts = cmd.split(" >> " if append else " > ")
-      actual_cmd = shlex.split(parts[0])
-      out_file = parts[1].strip()
+  def _prepare_artifact_directory(directory):
+    """Keep diagnostic storage private and reject substituted directories."""
+    try:
+      os.mkdir(directory, mode=0o700)
+    except FileExistsError:
+      pass
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+      if os.fstat(descriptor).st_uid != os.geteuid():
+        raise PermissionError("Artifact directory has an unexpected owner")
+      # Validated directory: owner-only traversal requires execute permission.
+      # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+      os.fchmod(descriptor, 0o700)
+    finally:
+      os.close(descriptor)
 
-      mode = "a" if append else "w"
+  @staticmethod
+  def _run_command(cmd: str | list[str], timeout: int = 20, *,
+                   output_file: str | None = None):
+    """Run a command and handle stdout redirection without a shell."""
+    mode = "w"
+    if isinstance(cmd, str):
+      if " > " in cmd or " >> " in cmd:
+        append = " >> " in cmd
+        parts = cmd.split(" >> " if append else " > ")
+        cmd = parts[0]
+        output_file = parts[1].strip()
+        mode = "a" if append else "w"
+      cmd = shlex.split(cmd)
+
+    if output_file is not None:
       try:
-        with open(out_file, mode) as f:
+        with open(output_file, mode) as f:
           proc = subprocess.Popen(
-            actual_cmd,
+            cmd,
             stdout=f, # Redirect stdout to file directly
             stderr=subprocess.PIPE,
             shell=False, # Semgrep safe
@@ -82,7 +102,7 @@ class DebugArtifactCollector(host_service.HostModule):
 
     # Standard command without redirection
     proc = subprocess.Popen(
-        shlex.split(cmd),
+        cmd,
         shell=False, # Semgrep safe
         text=True,
         stdout=subprocess.PIPE,
@@ -105,7 +125,7 @@ class DebugArtifactCollector(host_service.HostModule):
     board_type = ""
     try:
       # Connect to CONFIG_DB
-      db = swsscommon.SonicV2Connector()
+      db = swsscommon.SonicV2Connector(use_unix_socket_path=True)
       db.connect(db.CONFIG_DB)
       # Get device metadata
       metadata = db.get_all(db.CONFIG_DB, 'DEVICE_METADATA|localhost')
@@ -125,7 +145,7 @@ class DebugArtifactCollector(host_service.HostModule):
     COUNTER_CMDS = [
         "top -b -n 1 -w 500 > {}/top.txt",
         ('docker exec -i database '
-        'redis-dump -H 127.0.0.1 -p 6379 -d 2 -y > {}/counter_db.json'),
+        'sonic-db-dump -t unix_socket -n COUNTERS_DB -y > {}/counter_db.json'),
     ]
     counter_artifact_dir = os.path.join(
         directory,
@@ -197,9 +217,8 @@ class DebugArtifactCollector(host_service.HostModule):
           f"Not saving artifacts to persistent storage")
       return
     
-    os.makedirs(NONVOLATILE_ARTIFACT_DIR, exist_ok=True)
-
     try:
+      DebugArtifactCollector._prepare_artifact_directory(NONVOLATILE_ARTIFACT_DIR)
       shutil.copy(host_artifact_name, os.path.join(NONVOLATILE_ARTIFACT_DIR, artifact_name))
     except Exception as e:
       logger.warning(f"fail to copy artifact to persistent storage: {e}")
@@ -270,13 +289,11 @@ class DebugArtifactCollector(host_service.HostModule):
     ]
     DB_CMDS = [
         ('docker exec -i database '
-        'redis-dump -H 127.0.0.1 -p 6379 -d 0 -y > {}/appl_db.json'),
+        'sonic-db-dump -t unix_socket -n APPL_DB -y > {}/appl_db.json'),
         ('docker exec -i database '
-        'redis-dump -H 127.0.0.1 -p 6379 -d 1 -y > {}/asic_db.json'),
+        'sonic-db-dump -t unix_socket -n ASIC_DB -y > {}/asic_db.json'),
         ('docker exec -i database '
-        'redis-dump -H 127.0.0.1 -p 6379 -d 4 -y > {}/config_db.json'),
-        ('docker exec -i database '
-        'redis-cli -n 1 hgetall VIDTORID > {}/vidtorid.txt'),
+        'sonic-db-dump -t unix_socket -n CONFIG_DB -y > {}/config_db.json'),
     ]
     try:
       request = json.loads(req)
@@ -287,12 +304,16 @@ class DebugArtifactCollector(host_service.HostModule):
         PERSISTENT_STORAGE_KEY) if PERSISTENT_STORAGE_KEY in request else False
     
     dir_name = hostname + "_" + timestamp
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", dir_name) is None:
+      return 1, "Invalid artifact directory name"
     artifact_dir_host = os.path.join(ARTIFACT_DIR, dir_name, ARTIFACT_DIR_HOST)
     db_artifact_dir = os.path.join(ARTIFACT_DIR, dir_name, DB_ARTIFACT_DIR)
 
     # Prepare directories
     try:
-      os.makedirs(artifact_dir_host, exist_ok=True)
+      DebugArtifactCollector._prepare_artifact_directory(ARTIFACT_DIR)
+      os.mkdir(os.path.join(ARTIFACT_DIR, dir_name), mode=0o700)
+      os.mkdir(artifact_dir_host, mode=0o700)
     except Exception as e:
       logger.warning(f"collect_artifacts: failed to create artifact directory {artifact_dir_host}: {e}")
       return 1, str(e)
@@ -329,6 +350,19 @@ class DebugArtifactCollector(host_service.HostModule):
           # Continue the artifact collection in case of error.
           logger.warning(f"fail to execute command {cmd}, error:{err}")
 
+      try:
+        socket_path = swsscommon.SonicDBConfig.getDbSock("ASIC_DB")
+        db_id = swsscommon.SonicDBConfig.getDbId("ASIC_DB")
+      except Exception as e:
+        logger.warning("Failed to look up ASIC_DB for vidtorid.txt: %s", e)
+      else:
+        rc, _, err = DebugArtifactCollector._run_command(
+            ["docker", "exec", "-i", "database", "redis-cli", "-s", socket_path,
+             "-n", str(db_id), "hgetall", "VIDTORID"],
+            timeout=60, output_file=os.path.join(db_artifact_dir, "vidtorid.txt"))
+        if rc != 0:
+          logger.warning("Failed to collect vidtorid.txt: %s", err)
+
     # Collect counter artifacts at the end of the collection.
     if log_level == ARTIFACT_LEVEL_CRITICAL or log_level == ARTIFACT_LEVEL_ALL:
       DebugArtifactCollector._collect_counter_artifacts(artifact_dir_host, "post_",
@@ -336,6 +370,19 @@ class DebugArtifactCollector(host_service.HostModule):
 
     artifact_name = dir_name + ".tar.gz"
     host_artifact_name = ARTIFACT_DIR + "/" + artifact_name
+    try:
+      descriptor = os.open(
+          host_artifact_name,
+          os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+          0o600)
+      os.close(descriptor)
+    except OSError as error:
+      logger.warning(f"collect_artifacts: failed to create archive: {error}")
+      try:
+        shutil.rmtree(os.path.join(ARTIFACT_DIR, dir_name))
+      except OSError as cleanup_error:
+        logger.warning(f"collect_artifacts: failed to remove staging directory: {cleanup_error}")
+      return 1, str(error)
 
     cmd = ("tar -C " + ARTIFACT_DIR + " -zcvf " + host_artifact_name + " " +
            dir_name)
@@ -384,13 +431,28 @@ class DebugArtifactCollector(host_service.HostModule):
   @host_service.method(
       host_service.bus_name(MOD_NAME), in_signature="as", out_signature="is")
   def ack(self, options):
-    # The artifact name in container has a different prefix. Convert it to the
-    # host.
+    """Delete a regular artifact directly beneath the diagnostic directory."""
     if isinstance(options, str):
         options = [options]
-    artifact = ARTIFACT_DIR + options[0].removeprefix(ARTIFACT_DIR)
+    if (not isinstance(options, (list, tuple)) or len(options) != 1
+        or not isinstance(options[0], str) or "\0" in options[0]):
+      return 1, "Invalid artifact path"
+    artifact = os.path.normpath(options[0])
+    if (not os.path.isabs(artifact)
+        or os.path.dirname(artifact) != os.path.abspath(ARTIFACT_DIR)):
+      return 1, "Invalid artifact path"
     try:
-      os.remove(artifact)
+      directory = os.open(
+          ARTIFACT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+      try:
+        if os.fstat(directory).st_uid != os.geteuid():
+          raise PermissionError("Artifact directory has an unexpected owner")
+        name = os.path.basename(artifact)
+        if not stat.S_ISREG(os.stat(name, dir_fd=directory, follow_symlinks=False).st_mode):
+          return 1, "Invalid artifact file"
+        os.unlink(name, dir_fd=directory)
+      finally:
+        os.close(directory)
     except FileNotFoundError:
       return 1, "Artifact file not found: " + str(artifact)
     except PermissionError:

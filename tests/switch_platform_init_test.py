@@ -21,11 +21,19 @@ class TestSwitchPlatformInit(unittest.TestCase):
     patch = mock.patch.object(ppi, 'DBConnector')
     self.connector = patch.start()
     self.addCleanup(patch.stop)
+    self.platform_api = mock.MagicMock()
+    self.chassis = (
+        self.platform_api.platform.Platform.return_value.get_chassis.return_value
+    )
+    self.chassis.get_all_components.return_value = []
+    patch = mock.patch.dict(sys.modules, {'sonic_platform': self.platform_api})
+    patch.start()
+    self.addCleanup(patch.stop)
 
   def test_init_uses_three_explicit_native_socket_connections(self):
     ppi.SwitchPlatformInit()
     self.assertEqual(self.connector.call_args_list, [
-        mock.call(name, 0, False)
+        mock.call(name, 0, False, "", True)
         for name in ['CONFIG_DB', 'STATE_DB', 'APPL_STATE_DB']
     ])
 
@@ -34,7 +42,7 @@ class TestSwitchPlatformInit(unittest.TestCase):
     with self.assertRaises(SystemExit) as result:
       ppi.SwitchPlatformInit()
     self.assertEqual(result.exception.code, 1)
-    self.connector.assert_called_once_with('CONFIG_DB', 0, False)
+    self.connector.assert_called_once_with('CONFIG_DB', 0, False, "", True)
 
   def test_primary_version_dict(self):
     platform = ppi.SwitchPlatformInit()
@@ -234,17 +242,67 @@ class TestSwitchPlatformInit(unittest.TestCase):
           ])
           self.assertEqual(mock_rmtree.call_count, 2)
 
-  def test_write_sw_bootloader_paths(self):
+  def _assert_dmi_fallback(self, version):
     platform = ppi.SwitchPlatformInit()
     platform.state_db = mock.MagicMock()
     with mock.patch.object(
-        builtins, 'open', mock.mock_open(read_data='1.1.1\n')
+        builtins, 'open', mock.mock_open(read_data=f'{version}\n')
     ) as mock_open:
       platform.write_sw_bootloader_paths()
     mock_open.assert_called_once_with(ppi.BIOS_VERSION_FILE, 'r')
     platform.state_db.hset.assert_any_call(
-        ppi.SW_COMP_INFO_BOOTLOADER, ppi.SOFTWARE_VERSION, '1.1.1'
+        ppi.SW_COMP_INFO_BOOTLOADER, ppi.SOFTWARE_VERSION, version
     )
+
+  def test_write_sw_bootloader_paths(self):
+    self._assert_dmi_fallback('1.1.1')
+
+  def test_write_sw_bootloader_paths_prefers_customized_platform_bios(self):
+    onie = mock.Mock()
+    onie.get_name.return_value = 'ONIE'
+    bios = mock.Mock()
+    bios.get_name.return_value = 'BIOS'
+    bios.get_firmware_version.return_value = '0ACLH004_02.02.010_9600'
+    self.chassis.get_all_components.return_value = [onie, bios]
+    platform = ppi.SwitchPlatformInit()
+
+    with mock.patch.object(builtins, 'open') as mock_open:
+      platform.write_sw_bootloader_paths()
+
+    platform.state_db.hset.assert_has_calls([
+        mock.call(ppi.SW_COMP_INFO_BOOTLOADER, ppi.NAME, ppi.BOOT_LOADER_LC),
+        mock.call(ppi.SW_COMP_INFO_BOOTLOADER, ppi.PARENT, ppi.CHASSIS),
+        mock.call(
+            ppi.SW_COMP_INFO_BOOTLOADER,
+            ppi.SOFTWARE_VERSION,
+            '0ACLH004_02.02.010_9600',
+        ),
+        mock.call(ppi.SW_COMP_INFO_BOOTLOADER, ppi.TYPE, ppi.BOOT_LOADER_UC),
+    ])
+    mock_open.assert_not_called()
+    onie.get_firmware_version.assert_not_called()
+
+  def test_write_sw_bootloader_paths_without_platform_api(self):
+    with mock.patch.dict(sys.modules, {'sonic_platform': None}):
+      self._assert_dmi_fallback('5.11')
+
+  def test_write_sw_bootloader_paths_without_platform_bios_version(self):
+    bios = mock.Mock()
+    bios.get_name.return_value = 'BIOS'
+    self.chassis.get_all_components.return_value = [bios]
+    for version in (None, '', 'N/A'):
+      with self.subTest(version=version):
+        bios.get_firmware_version.return_value = version
+        self._assert_dmi_fallback('5.11')
+
+  def test_write_sw_bootloader_paths_platform_bios_error(self):
+    bios = mock.Mock()
+    bios.get_name.return_value = 'BIOS'
+    self.chassis.get_all_components.return_value = [bios]
+    for error in (NotImplementedError, RuntimeError, OSError):
+      with self.subTest(error=error):
+        bios.get_firmware_version.side_effect = error('BIOS unavailable')
+        self._assert_dmi_fallback('5.11')
 
   def test_write_sw_bootloader_paths_without_dmi(self):
     # The kernel does not create the DMI sysfs entries when the firmware does
@@ -272,7 +330,6 @@ class TestSwitchPlatformInit(unittest.TestCase):
     platform = ppi.SwitchPlatformInit()
     with mock.patch.object(builtins, 'open', mock.mock_open(read_data='\n')):
       self.assertEqual(platform.get_bios_version(), ppi.NOT_APPLICABLE)
-
 
   def test_write_sw_network_stack_paths(self):
     platform = ppi.SwitchPlatformInit()
@@ -452,7 +509,6 @@ class TestSwitchPlatformInit(unittest.TestCase):
         ppi.SWITCH_PLATFORM_READY,
     )
 
-
   def test_main_on_platform_without_dmi(self):
     # Regression: on platforms without DMI the BIOS version could not be read,
     # main() raised and SWITCH_PLATFORM_INIT|ready was never written.
@@ -472,6 +528,7 @@ class TestSwitchPlatformInit(unittest.TestCase):
             'Available:\n'
             'SONiC-OS-image1\n'
         )
+      # Reproduce the original failure if the fallback reverts to cat.
       if command == ['cat', ppi.BIOS_VERSION_FILE]:
         raise subprocess.CalledProcessError(1, command)
       raise AssertionError(f'Unexpected command: {command}')

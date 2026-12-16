@@ -127,8 +127,12 @@ class TestDebugArtifactCollector:
         assert "ready" in msg.lower()
     
     def test_ack_failure(self):
-        with mock.patch("debug_info.os.remove", side_effect=OSError("fail")):
-            rc, msg = self.debug_info_module.ack("/tmp/foo")
+        artifact = os.path.join(self.base_path, "fixture.tar.gz")
+        with open(artifact, "w") as fixture:
+            fixture.write("fixture")
+        with mock.patch("debug_info.ARTIFACT_DIR", self.base_path), \
+             mock.patch("debug_info.os.unlink", side_effect=OSError("fail")):
+            rc, msg = self.debug_info_module.ack(artifact)
             assert rc == 1
             assert "Failed to delete" in msg
     
@@ -141,6 +145,49 @@ class TestDebugArtifactCollector:
         fake_dir = tmp_path
         with mock.patch("debug_info.DebugArtifactCollector._run_command", side_effect=[(1, "", "err"), (1, "", "err")]):
             DebugArtifactCollector._collect_counter_artifacts(str(fake_dir), "ut_", "x86_64")
+
+    def test_counter_dump_uses_database_name(self):
+        with mock.patch("debug_info.DebugArtifactCollector._run_command",
+                        return_value=(0, "", "")) as run:
+            DebugArtifactCollector._collect_counter_artifacts(
+                self.base_path, "ut_", "x86_64")
+        dumps = [call.args[0] for call in run.call_args_list
+                 if "sonic-db-dump" in call.args[0]]
+        assert len(dumps) == 1
+        assert dumps[0].startswith(
+            "docker exec -i database sonic-db-dump -t unix_socket -n COUNTERS_DB -y > ")
+        assert dumps[0].endswith("/counter_db.json")
+
+    def test_database_dumps_keep_names_and_output_files(self):
+        socket_path = "/run/redis/asic db.sock"
+        with mock.patch("debug_info.ARTIFACT_DIR", self.base_path), \
+             mock.patch("debug_info.swsscommon.SonicDBConfig") as db_config, \
+             mock.patch("debug_info.DebugArtifactCollector._collect_host_files"), \
+             mock.patch("debug_info.DebugArtifactCollector._collect_teamdctl_data"), \
+             mock.patch("debug_info.DebugArtifactCollector._run_command",
+                        return_value=(0, "", "")) as run:
+            db_config.getDbSock.return_value = socket_path
+            db_config.getDbId.return_value = 7
+            rc, _ = DebugArtifactCollector.collect_artifacts(
+                '{"level": "critical"}', "now", "x86_64", "switch")
+        assert rc == 0
+        commands = [call.args[0] for call in run.call_args_list
+                    if isinstance(call.args[0], str)]
+        for database, filename in (("APPL_DB", "appl_db.json"),
+                                   ("ASIC_DB", "asic_db.json"),
+                                   ("CONFIG_DB", "config_db.json")):
+            assert any(command.startswith(
+                "docker exec -i database sonic-db-dump -t unix_socket -n {} -y > ".format(database))
+                       and command.endswith("/" + filename) for command in commands)
+        db_config.getDbSock.assert_called_once_with("ASIC_DB")
+        db_config.getDbId.assert_called_once_with("ASIC_DB")
+        run.assert_any_call(
+            ["docker", "exec", "-i", "database", "redis-cli", "-s", socket_path,
+             "-n", "7", "hgetall", "VIDTORID"],
+            timeout=60,
+            output_file=os.path.join(self.base_path, "switch_now", "host", "db",
+                                     "vidtorid.txt"))
+        assert not any(" redis-dump " in command for command in commands)
 
     def test_save_persistent_storage_flag_exists(self):
         fake_flag = os.path.join(self.base_path, "nv.tmp")

@@ -85,7 +85,7 @@ class SwitchPlatformInit:
 
   @staticmethod
   def _connect_redis(db_name):
-    return DBConnector(db_name, 0, False)
+    return DBConnector(db_name, 0, False, "", True)
 
   def populate_version_dictionaries(self):
     """Populate the version dictionaries for the primary and alternate versions."""
@@ -251,21 +251,25 @@ class SwitchPlatformInit:
     """
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, NAME, BOOT_LOADER_LC)
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, PARENT, CHASSIS)
-    self.state_db.hset(
-        SW_COMP_INFO_BOOTLOADER, SOFTWARE_VERSION, self.get_bios_version()
-    )
+    bios_version = self.get_bios_version()
+    self.state_db.hset(SW_COMP_INFO_BOOTLOADER, SOFTWARE_VERSION, bios_version)
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, TYPE, BOOT_LOADER_UC)
 
   def get_bios_version(self) -> str:
-    """Gets the BIOS version exposed by the kernel DMI interface.
+    """Get the platform BIOS version, falling back to DMI and then N/A."""
+    try:
+      import sonic_platform
 
-    Not every platform exposes DMI data: when the firmware does not populate
-    the SMBIOS tables, the kernel does not create the DMI sysfs entries and
-    BIOS_VERSION_FILE does not exist.
+      chassis = sonic_platform.platform.Platform().get_chassis()
+      for component in chassis.get_all_components():
+        if component.get_name() == "BIOS":
+          bios_version = component.get_firmware_version()
+          if bios_version and bios_version != NOT_APPLICABLE:
+            return bios_version
+    except Exception as error:
+      logger.warning("Unable to read BIOS version from platform API: %s", error)
 
-    Returns:
-      The BIOS version, or NOT_APPLICABLE if it is not available.
-    """
+    # Firmware without SMBIOS tables may not expose DMI entries in sysfs.
     try:
       with open(BIOS_VERSION_FILE, "r") as f:
         bios_version = f.read().strip()
