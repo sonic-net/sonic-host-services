@@ -19,6 +19,16 @@ def debug_info(monkeypatch, tmp_path):
     package = ModuleType("host_modules")
     package.__path__ = []
     package.host_service = service
+    diag = ModuleType("host_modules.diag_collect")
+    # ack asks diag_collect whether a name is a Check file. Nothing is, in these tests.
+    diag.job_key = lambda name: None
+    package.diag_collect = diag
+    # secure_dir imports nothing, so the tests use the real one.
+    secure_path = Path(__file__).resolve().parents[2] / "host_modules" / "secure_dir.py"
+    secure_spec = importlib.util.spec_from_file_location("host_modules.secure_dir", secure_path)
+    secure = importlib.util.module_from_spec(secure_spec)
+    secure_spec.loader.exec_module(secure)
+    package.secure_dir = secure
     utils = ModuleType("utils")
     utils.__path__ = []
     database = ModuleType("utils.sonic_db_utils")
@@ -28,6 +38,8 @@ def debug_info(monkeypatch, tmp_path):
     for name, module in {
         "host_modules": package,
         "host_modules.host_service": service,
+        "host_modules.diag_collect": diag,
+        "host_modules.secure_dir": secure,
         "utils": utils,
         "utils.sonic_db_utils": database,
         "swsscommon": swss,
@@ -78,6 +90,33 @@ def test_acknowledgement_rejects_out_of_scope_entries(debug_info, tmp_path, kind
     assert outside.read_bytes() == b"retained"
     assert sibling_artifact.read_bytes() == b"retained"
     assert link.is_symlink()
+
+
+@pytest.mark.parametrize("name", [
+    "switch_20261208_000000000000_techsupport.tar.gz",
+    "switch_20261208_000000000000_techsupport.tar.gz.partial",
+    "switch_20261208_000000000000_npu_techsupport.tar.gz.partial",
+    "switch_20261208_000000000000_npu_techsupport.tar.gz.failed",
+    "switch_20261208_000000000000_udump.tar.gz.partial",
+])
+def test_acknowledgement_leaves_check_files_to_check_ack(debug_info, name):
+    # The real diag_collect decides what a Check file is, so use its job_key here.
+    path = Path(__file__).resolve().parents[2] / "host_modules" / "diag_collect.py"
+    spec = importlib.util.spec_from_file_location("diag_collect_real", path)
+    real = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(real)
+    debug_info.diag_collect.job_key = real.job_key
+    root = Path(debug_info.ARTIFACT_DIR)
+    root.mkdir(mode=0o700)
+    check_file = root / name
+    check_file.write_bytes(b"check file")
+    legacy = root / "fixture.tar.gz"
+    legacy.write_bytes(b"fixture")
+    collector = debug_info.DebugArtifactCollector.__new__(debug_info.DebugArtifactCollector)
+    assert collector.ack(str(check_file))[0] != 0
+    assert check_file.read_bytes() == b"check file"
+    assert collector.ack(str(legacy)) == (0, "")
+    assert not legacy.exists()
 
 
 def test_collection_keeps_artifact_root_private(debug_info, monkeypatch):
