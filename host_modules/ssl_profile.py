@@ -9,9 +9,10 @@ One directory per SSL profile id:
 After a completed install, delete, or restore, the module calls
 `_notify_consumers()`. The same hook is the `notify_profile_update` D-Bus
 method, so a consumer or an operator can also trigger it by hand. The hook is
-a stub here: it has no consumer. A consumer adds its own reload to
-`_notify_consumers()` (for example syslog: restart rsyslog-config when a
-SYSLOG_SERVER row uses the profile).
+where the host TLS consumers are reloaded. Today the only consumer is syslog:
+rsyslog-config is restarted when a CONFIG_DB SYSLOG_SERVER row uses the profile
+as its tls_profile_id, so rsyslog.conf is re-rendered and rsyslog reloads the
+PEMs. Add other consumers (RADIUS, OpenSSH, ...) to `_notify_consumers()`.
 
 STATE_DB SSL_PROFILE|<id> tracks Certz profile existence on the host:
 AddProfile creates the key with installed=false; install_profile sets
@@ -33,6 +34,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 
 from host_modules import host_service
 
@@ -231,16 +233,44 @@ def _delete_ssl_profile_state(profile_id):
         logger.warning('%s: STATE_DB SSL_PROFILE delete failed: %s', MOD_NAME, err)
 
 
-def _notify_consumers(profile_id):
-    """Tell host services that bind this SSL profile that its PEMs changed.
+def _profile_used_by_syslog(profile_id):
+    """True if CONFIG_DB SYSLOG_SERVER has a row with this tls_profile_id."""
+    if not profile_id:
+        return False
+    try:
+        from swsscommon.swsscommon import ConfigDBConnector
+        db = ConfigDBConnector()
+        db.connect(wait_for_init=False, retry_on=False)
+        servers = db.get_table('SYSLOG_SERVER') or {}
+        for row in servers.values():
+            if isinstance(row, dict) and row.get('tls_profile_id') == profile_id:
+                return True
+    except Exception as err:
+        logger.warning('%s: CONFIG_DB SYSLOG_SERVER lookup failed: %s',
+                       MOD_NAME, err)
+    return False
 
-    Stub: no consumer is wired in here. A consumer (syslog, RADIUS, OpenSSH,
-    ...) adds its own check and reload below: look up whether the profile id
-    is referenced in CONFIG_DB, and if so restart that consumer's config unit.
+
+def _restart_rsyslog_config():
+    """Restart rsyslog-config so Jinja re-scans /etc/sonic/ssl-certs."""
+    try:
+        subprocess.run(['systemctl', 'reset-failed', 'rsyslog-config',
+                        'rsyslog'], check=False)
+        subprocess.run(['systemctl', 'restart', 'rsyslog-config'], check=True)
+    except Exception as err:
+        logger.warning('%s: failed to restart rsyslog-config: %s', MOD_NAME, err)
+
+
+def _notify_consumers(profile_id):
+    """Reload the host services that bind this SSL profile in CONFIG_DB.
+
     Called after install, delete and restore, and by notify_profile_update.
+    Syslog is the only consumer so far. Add the next one (RADIUS, OpenSSH,
+    ...) here: check whether the profile id is referenced, and if so restart
+    that consumer's config unit.
     """
-    logger.debug('%s: no consumers registered for SSL profile %s',
-                 MOD_NAME, profile_id)
+    if _profile_used_by_syslog(profile_id):
+        _restart_rsyslog_config()
 
 
 class SslProfile(host_service.HostModule):

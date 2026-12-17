@@ -23,6 +23,8 @@ PROFILE = 'siem-east'
 OTHER_PROFILE = 'siem-west'
 # Bound at import (collection) time, before any test can replace os.remove.
 _REAL_OS_REMOVE = os.remove
+# Bound at import time, before the fixture replaces the hook with a mock.
+_REAL_NOTIFY_CONSUMERS = ssl_profile._notify_consumers
 
 
 @pytest.fixture
@@ -325,6 +327,104 @@ class TestNotifyProfileUpdate(object):
         assert msg
         fs['notify'].assert_not_called()
 
-    def test_notify_consumers_stub_is_harmless(self):
-        # The real hook, not the fixture mock: it has no consumer and must not raise.
+
+@pytest.fixture
+def syslog_hooks(monkeypatch):
+    used = mock.Mock(return_value=False)
+    restart = mock.Mock()
+    monkeypatch.setattr(ssl_profile, '_profile_used_by_syslog', used)
+    monkeypatch.setattr(ssl_profile, '_restart_rsyslog_config', restart)
+    return {'used': used, 'restart': restart}
+
+
+class TestNotifyConsumers(object):
+    """The real _notify_consumers hook, with the syslog helpers mocked."""
+
+    def test_restarts_rsyslog_when_syslog_uses_profile(self, syslog_hooks):
+        syslog_hooks['used'].return_value = True
         ssl_profile._notify_consumers(PROFILE)
+        syslog_hooks['used'].assert_called_once_with(PROFILE)
+        syslog_hooks['restart'].assert_called_once()
+
+    def test_no_restart_when_profile_unused(self, syslog_hooks):
+        ssl_profile._notify_consumers(PROFILE)
+        syslog_hooks['restart'].assert_not_called()
+
+    def test_notify_profile_update_restarts_when_used(self, tls_mod, syslog_hooks):
+        syslog_hooks['used'].return_value = True
+        code, msg = tls_mod.notify_profile_update(PROFILE)
+        assert code == 0, msg
+        syslog_hooks['restart'].assert_called_once()
+
+    @pytest.mark.parametrize('bad', ['', '..', 'a/b', 'gnxi'])
+    def test_invalid_id_does_not_look_up_or_restart(self, tls_mod, syslog_hooks, bad):
+        code, _ = tls_mod.notify_profile_update(bad)
+        assert code == 1
+        syslog_hooks['used'].assert_not_called()
+        syslog_hooks['restart'].assert_not_called()
+
+    def test_install_restarts_when_used(self, tls_mod, fs, syslog_hooks, monkeypatch):
+        # The fixture mocks the hook; use the real one for the end to end path.
+        monkeypatch.setattr(ssl_profile, '_notify_consumers',
+                            _REAL_NOTIFY_CONSUMERS)
+        syslog_hooks['used'].return_value = True
+        paths = _write_sources(fs['src_root'], PROFILE)
+        code, msg = tls_mod.install_profile(
+            PROFILE, paths['cert'], paths['key'], paths['ca'])
+        assert code == 0, msg
+        syslog_hooks['restart'].assert_called_once()
+
+    def test_delete_restarts_when_used(self, tls_mod, fs, syslog_hooks, monkeypatch):
+        monkeypatch.setattr(ssl_profile, '_notify_consumers',
+                            _REAL_NOTIFY_CONSUMERS)
+        syslog_hooks['used'].return_value = True
+        code, msg = tls_mod.delete_profile(PROFILE)
+        assert code == 0, msg
+        syslog_hooks['restart'].assert_called_once()
+
+
+class TestProfileUsedBySyslog(object):
+
+    def _db(self, table):
+        db = mock.Mock()
+        db.get_table.return_value = table
+        return db
+
+    def test_matches_tls_profile_id(self):
+        db = self._db({
+            '10.0.0.1': {'protocol': 'udp'},
+            '10.0.0.5': {'protocol': 'tls', 'tls_profile_id': PROFILE},
+        })
+        with mock.patch('swsscommon.swsscommon.ConfigDBConnector',
+                        return_value=db, create=True):
+            assert ssl_profile._profile_used_by_syslog(PROFILE) is True
+            assert ssl_profile._profile_used_by_syslog(OTHER_PROFILE) is False
+
+    def test_empty_table(self):
+        with mock.patch('swsscommon.swsscommon.ConfigDBConnector',
+                        return_value=self._db(None), create=True):
+            assert ssl_profile._profile_used_by_syslog(PROFILE) is False
+
+    def test_empty_profile_id(self):
+        assert ssl_profile._profile_used_by_syslog('') is False
+
+    def test_db_error_is_not_fatal(self):
+        with mock.patch('swsscommon.swsscommon.ConfigDBConnector',
+                        side_effect=RuntimeError('no db'), create=True):
+            assert ssl_profile._profile_used_by_syslog(PROFILE) is False
+
+
+class TestRestartRsyslogConfig(object):
+
+    def test_runs_reset_failed_then_restart(self):
+        with mock.patch('subprocess.run') as run:
+            ssl_profile._restart_rsyslog_config()
+        cmds = [c.args[0] for c in run.call_args_list]
+        assert cmds == [
+            ['systemctl', 'reset-failed', 'rsyslog-config', 'rsyslog'],
+            ['systemctl', 'restart', 'rsyslog-config'],
+        ]
+
+    def test_failure_is_logged_not_raised(self):
+        with mock.patch('subprocess.run', side_effect=OSError('boom')):
+            ssl_profile._restart_rsyslog_config()
