@@ -42,7 +42,10 @@ class Glome(host_service.HostModule):
         os.fchmod(tmp.fileno(), stat.S_IRUSR | stat.S_IWUSR)
       os.replace(tmp.name, file_path)
     except BaseException:
-      self._remove_config_file(tmp.name)
+      try:
+        self._remove_config_file(tmp.name)
+      except OSError as cleanup_error:
+        logger.warning('Could not remove staged GLOME file: %s', cleanup_error)
       raise
 
   @host_service.method(

@@ -118,6 +118,20 @@ class TestGlome(unittest.TestCase):
     self.assertNotEqual(result[0], 0)
     self.assertEqual(list(self.active.parent.iterdir()), [])
 
+  def test_cleanup_failure_preserves_replace_error(self):
+    self.active.write_text('previous config')
+    cleanup_error = PermissionError('cleanup denied')
+    with mock.patch('glome.os.replace', side_effect=OSError('replace failed')), \
+         mock.patch('glome.os.remove', side_effect=cleanup_error) as remove, \
+         self.assertLogs('glome', level='WARNING') as logs:
+      result = self.glome_module.push_config(self._get_json_payload())
+    remove.assert_called_once()
+    self.assertEqual(result[0], 2)
+    self.assertIn('replace failed', result[1])
+    self.assertNotIn('cleanup denied', result[1])
+    self.assertTrue(any('cleanup denied' in msg for msg in logs.output))
+    self.assertEqual(self.active.read_text(), 'previous config')
+
   def test_failed_backup_preserves_active_config(self):
     self.active.write_text('previous config')
     with mock.patch('glome.shutil.copy', side_effect=PermissionError):
