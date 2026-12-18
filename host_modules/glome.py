@@ -18,6 +18,7 @@ class Glome(host_service.HostModule):
 
   _GLOME_PATH = '/host/glome/glome.conf'
   _GLOME_BACKUP_PATH = '/host/glome/glome_backup.conf'
+  _checkpoint_id = None
 
   def _remove_config_file(self, file_path: str) -> None:
     try:
@@ -41,19 +42,29 @@ class Glome(host_service.HostModule):
       host_service.bus_name(MOD_NAME), in_signature='s', out_signature='is'
   )
   def push_config(self, request: str) -> tuple[int, str]:
-    """Backs up and updates the GLOME configuration file.
+    """Support clients that use the original untagged checkpoint."""
+    return self._push_config(request, None)
 
-    Creates a backup of the GLOME configuration file, then stores the request
-    in the GLOME configuration file on the switch host.
-    """
+  @host_service.method(
+      host_service.bus_name(MOD_NAME), in_signature='ss', out_signature='is'
+  )
+  def push_config_tracked(self, request: str, checkpoint_id: str) -> tuple[int, str]:
+    """Associate this push with its checkpoint, even if the reply is lost."""
+    if not checkpoint_id:
+      return 1, 'Missing checkpoint ID'
+    return self._push_config(request, checkpoint_id)
+
+  def _push_config(self, request, checkpoint_id):
     try:
-      # create a checkpoint first
+      # The GLib loop dispatches these methods serially. A failed copy can
+      # leave a partial backup, so invalidate its previous owner first.
+      self._checkpoint_id = None
       if os.path.exists(self._GLOME_PATH):
         # copy() copies the file data and the file’s permission mode.
         shutil.copy(src=self._GLOME_PATH, dst=self._GLOME_BACKUP_PATH)
       else:
         self._remove_config_file(self._GLOME_BACKUP_PATH)
-      # process the request
+      self._checkpoint_id = checkpoint_id
       payload = json.loads(request)
       if payload['enabled']:
         self._write_config_file(payload)
@@ -77,7 +88,21 @@ class Glome(host_service.HostModule):
       host_service.bus_name(MOD_NAME), in_signature='', out_signature='is'
   )
   def restore_checkpoint(self) -> tuple[int, str]:
-    """Restores the GLOME configuration file to the backup file."""
+    """Restore a legacy checkpoint."""
+    if self._checkpoint_id is not None:
+      return 1, 'Checkpoint ID required'
+    return self._restore_checkpoint()
+
+  @host_service.method(
+      host_service.bus_name(MOD_NAME), in_signature='s', out_signature='is'
+  )
+  def restore_if_current(self, checkpoint_id: str) -> tuple[int, str]:
+    """Only restore a backup created by this push."""
+    if checkpoint_id != self._checkpoint_id:
+      return 0, ''
+    return self._restore_checkpoint()
+
+  def _restore_checkpoint(self):
     try:
       if os.path.exists(self._GLOME_BACKUP_PATH):
         # copy() copies the file data and the file’s permission mode.
@@ -90,6 +115,7 @@ class Glome(host_service.HostModule):
     except OSError as e:
       logger.error('OSError: %s', e)
       return 2, f'An OSError error occurred: {e}'
+    self._checkpoint_id = None
     return 0, ''
 
 
