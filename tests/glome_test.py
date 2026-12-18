@@ -1,5 +1,7 @@
 import filecmp
 import os
+from pathlib import Path
+import stat
 import sys
 import tempfile
 import unittest
@@ -17,26 +19,33 @@ class TestGlome(unittest.TestCase):
 
   payload = '[service]\nkey = key\nkey-version = 1\nurl-prefix = url_prefix\n\n'
 
-  def setUp(self):
+  @classmethod
+  def setUpClass(cls):
     with mock.patch('glome.Glome.__init__', return_value=None):
-      self.glome_module = glome.Glome(glome.MOD_NAME)
-    self.glome_file = tempfile.NamedTemporaryFile(mode='w+', delete=False)
+      cls.glome_module = glome.Glome(glome.MOD_NAME)
+
+  def setUp(self):
+    directory = tempfile.TemporaryDirectory()
+    self.addCleanup(directory.cleanup)
+    self.glome_file = tempfile.NamedTemporaryFile(
+        mode='w+', dir=directory.name, delete=False
+    )
     self.glome_backup_file = tempfile.NamedTemporaryFile(
-        mode='w+', delete=False
+        mode='w+', dir=directory.name, delete=False
     )
     glome.Glome._GLOME_PATH = self.glome_file.name
+    self.active = Path(self.glome_file.name)
     glome.Glome._GLOME_BACKUP_PATH = self.glome_backup_file.name
 
   def tearDown(self):
     self.glome_file.close()
     self.glome_backup_file.close()
 
-  def _get_json_payload(self, enabled=True, version=1):
+  def _get_json_payload(self, enabled=True):
     if enabled:
       return (
-          '{"enabled": true, "key": "key", "key_version": %d, "url_prefix":'
+          '{"enabled": true, "key": "key", "key_version": 1, "url_prefix":'
           ' "url_prefix"}'
-          % version
       )
     else:
       return '{"enabled": false}'
@@ -77,6 +86,60 @@ class TestGlome(unittest.TestCase):
     self.assertEqual(result[0], 0)
     with open(glome.Glome._GLOME_PATH, 'r') as f:
       self.assertEqual(f.read(), self.payload)
+      self.assertEqual(stat.S_IMODE(os.fstat(f.fileno()).st_mode), 0o600)
+
+  def test_failed_write_preserves_active_config(self):
+    def fail_after_partial_write(stream):
+      stream.write('partial config')
+      raise OSError('write failed')
+
+    self.active.write_text('previous config')
+    before = set(self.active.parent.iterdir())
+    with mock.patch('glome.configparser.ConfigParser.write',
+                    side_effect=fail_after_partial_write):
+      result = self.glome_module.push_config(self._get_json_payload())
+    self.assertNotEqual(result[0], 0)
+    self.assertEqual(self.active.read_text(), 'previous config')
+    self.assertEqual(set(self.active.parent.iterdir()), before)
+
+  def test_failed_permissions_leave_first_push_unconfigured(self):
+    self.active.unlink()
+    # Fail either form of chmod, including the original in-place write.
+    with mock.patch('glome.os.chmod', side_effect=PermissionError), \
+         mock.patch('glome.os.fchmod', side_effect=PermissionError):
+      result = self.glome_module.push_config(self._get_json_payload())
+    self.assertNotEqual(result[0], 0)
+    self.assertEqual(list(self.active.parent.iterdir()), [])
+
+  def test_failed_replace_leaves_first_push_unconfigured(self):
+    self.active.unlink()
+    with mock.patch('glome.os.replace', side_effect=PermissionError):
+      result = self.glome_module.push_config(self._get_json_payload())
+    self.assertNotEqual(result[0], 0)
+    self.assertEqual(list(self.active.parent.iterdir()), [])
+
+  def test_failed_backup_preserves_active_config(self):
+    self.active.write_text('previous config')
+    with mock.patch('glome.shutil.copy', side_effect=PermissionError):
+      result = self.glome_module.push_config(self._get_json_payload())
+    self.assertNotEqual(result[0], 0)
+    self.assertEqual(self.active.read_text(), 'previous config')
+
+  def test_restore_first_push(self):
+    self.active.unlink()
+    result = self.glome_module.push_config(self._get_json_payload())
+    self.assertEqual(result[0], 0)
+    self.assertTrue(self.active.exists())
+    self.assertEqual(self.glome_module.restore_checkpoint()[0], 0)
+    self.assertFalse(self.active.exists())
+
+  def test_restore_after_disable(self):
+    self.active.write_text(self.payload)
+    request = self._get_json_payload(enabled=False)
+    self.assertEqual(self.glome_module.push_config(request)[0], 0)
+    self.assertFalse(self.active.exists())
+    self.assertEqual(self.glome_module.restore_checkpoint()[0], 0)
+    self.assertEqual(self.active.read_text(), self.payload)
 
   def test_push_config_error(self):
     result = self.glome_module.push_config('invalid json')
@@ -99,58 +162,6 @@ class TestGlome(unittest.TestCase):
     os.remove(self.glome_file.name)
     result = self.glome_module.restore_checkpoint()
     self.assertEqual(result[0], 0)
-
-  def test_restore_only_current_checkpoint(self):
-    service = self.glome_module
-    request = self._get_json_payload()
-    self.assertEqual(service.push_config_tracked(request, 'A')[0], 0)
-    self.assertEqual(service.push_config_tracked(self._get_json_payload(version=2), 'B')[0], 0)
-    with mock.patch('glome.shutil.copy', side_effect=PermissionError):
-      self.assertNotEqual(service.push_config_tracked(request, 'C')[0], 0)
-    self.assertEqual(service.restore_if_current('C')[0], 0)
-    with open(self.glome_file.name) as f:
-      self.assertEqual(f.read(), self.payload.replace('1', '2'))
-
-  def test_restore_after_failed_write(self):
-    service = self.glome_module
-    self.glome_file.write(self.payload)
-    self.glome_file.flush()
-    request = self._get_json_payload(version=2)
-    write = service._write_config_file
-
-    def fail_after_write(payload):
-      write(payload)
-      raise PermissionError
-
-    with mock.patch.object(service, '_write_config_file', fail_after_write):
-      self.assertNotEqual(service.push_config_tracked(request, 'B')[0], 0)
-    with open(self.glome_file.name) as f:
-      self.assertEqual(f.read(), self.payload.replace('1', '2'))
-    self.assertEqual(service.restore_if_current('B')[0], 0)
-    with open(self.glome_file.name) as f:
-      self.assertEqual(f.read(), self.payload)
-
-  def test_restore_ignores_old_and_consumed_ids(self):
-    service = self.glome_module
-    request = self._get_json_payload()
-    self.assertEqual(service.push_config_tracked(request, 'A')[0], 0)
-    self.assertEqual(service.push_config_tracked(self._get_json_payload(False), 'B')[0], 0)
-    self.assertEqual(service.restore_if_current('A')[0], 0)
-    self.assertNotEqual(service.restore_checkpoint()[0], 0)
-    self.assertFalse(os.path.exists(self.glome_file.name))
-    self.assertEqual(service.restore_if_current('B')[0], 0)
-    self.assertTrue(os.path.exists(self.glome_file.name))
-    with mock.patch('glome.shutil.copy') as copy:
-      self.assertEqual(service.restore_if_current('B')[0], 0)
-      copy.assert_not_called()
-
-  def test_restore_first_push(self):
-    os.remove(self.glome_file.name)
-    service = self.glome_module
-    self.assertEqual(service.push_config_tracked(self._get_json_payload(), 'A')[0], 0)
-    self.assertTrue(os.path.exists(self.glome_file.name))
-    self.assertEqual(service.restore_if_current('A')[0], 0)
-    self.assertFalse(os.path.exists(self.glome_file.name))
 
   def test_restore_checkpoint_copy(self):
     self.glome_backup_file.write(self.payload)
