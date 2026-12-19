@@ -22,6 +22,8 @@ import stat
 import subprocess
 
 from host_modules import host_service
+from host_modules import diag_collect
+from host_modules import secure_dir
 from utils.sonic_db_utils import SonicDbUtils
 from swsscommon import swsscommon
 
@@ -57,19 +59,7 @@ class DebugArtifactCollector(host_service.HostModule):
   @staticmethod
   def _prepare_artifact_directory(directory):
     """Keep diagnostic storage private and reject substituted directories."""
-    try:
-      os.mkdir(directory, mode=0o700)
-    except FileExistsError:
-      pass
-    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-      if os.fstat(descriptor).st_uid != os.geteuid():
-        raise PermissionError("Artifact directory has an unexpected owner")
-      # Validated directory: owner-only traversal requires execute permission.
-      # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
-      os.fchmod(descriptor, 0o700)
-    finally:
-      os.close(descriptor)
+    secure_dir.prepare(directory)
 
   @staticmethod
   def _run_command(cmd: str | list[str], timeout: int = 20, *,
@@ -441,6 +431,10 @@ class DebugArtifactCollector(host_service.HostModule):
     if (not os.path.isabs(artifact)
         or os.path.dirname(artifact) != os.path.abspath(ARTIFACT_DIR)):
       return 1, "Invalid artifact path"
+    # Healthz Check files (archives, .partial and .failed) are removed only by check_ack,
+    # which refuses a job that is still running.
+    if diag_collect.job_key(os.path.basename(artifact)):
+      return 1, "Invalid artifact file: Check files are acknowledged with check_ack"
     try:
       directory = os.open(
           ARTIFACT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -460,6 +454,35 @@ class DebugArtifactCollector(host_service.HostModule):
     except OSError as error:
       return 1, "Failed to delete artifact file with error: " + str(error)
     return 0, ""
+
+  @staticmethod
+  def _check_call(options, function):
+    """Call function with the one argument of a Check request, or refuse an empty request."""
+    if isinstance(options, str):
+      options = [options]
+    if not options:
+      return 1, "INVALID_ARGUMENT: empty request"
+    return function(options[0])
+
+  @host_service.method(
+      host_service.bus_name(MOD_NAME), in_signature="as", out_signature="is")
+  def start_check(self, options):
+    """Start the Healthz collectors. options is one JSON string, {"component": "<name>"}."""
+    def start(request):
+      if not self._board_type or self._hostname == DEFAULT_HOSTNAME:
+        self._hostname, self._board_type = DebugArtifactCollector.get_device_metadata()
+      return diag_collect.start(request, self._hostname)
+    return self._check_call(options, start)
+
+  @host_service.method(
+      host_service.bus_name(MOD_NAME), in_signature="as", out_signature="is")
+  def check_status(self, options):
+    return self._check_call(options, diag_collect.status)
+
+  @host_service.method(
+      host_service.bus_name(MOD_NAME), in_signature="as", out_signature="is")
+  def check_ack(self, options):
+    return self._check_call(options, diag_collect.acknowledge)
 
 def register():
   """Return class name."""
