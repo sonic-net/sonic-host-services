@@ -5,10 +5,10 @@ import json
 import os
 import logging
 import stat
+import subprocess
 import tempfile
 
 from host_modules import host_service
-from utils.run_cmd import _run_command
 
 MOD_NAME = 'gnsi_console'
 
@@ -18,7 +18,7 @@ PASSWD_FILE_CHECKPOINT_FILE = PASSWD_FILE + "_checkpoint"
 PASSWD_FILE_TEMP = PASSWD_FILE + "_temp"
 
 # Openssl command to generate hashed password using SHA512-based algorithm
-OPENSSL_COMMAND = "openssl passwd -6 "
+OPENSSL_COMMAND = ["openssl", "passwd", "-6", "-stdin"]
 
 # Constant trailing info regarding each password in the password file
 TRAILING_PASSWORD_INFO = ":12215:0:99999:7:::\n"
@@ -67,13 +67,21 @@ class GnsiConsole(host_service.HostModule):
     def get_hashed_password(self, text_password):
         """Generates and returns hashed password for given text password using
            SHA-512-based password algorithm. Returns empty string on failure."""
-        rc, stdout, stderr = _run_command(OPENSSL_COMMAND + text_password)
-        if rc:
-            logger.error("%s: Failed to get hash for given text password "
-                             "with stdout: %s, stderr: %s"
-                             % (MOD_NAME, stdout, stderr))
+        if (not isinstance(text_password, str) or not text_password or
+                any(character in text_password for character in "\x00\r\n")):
+            logger.error("%s: Unsupported console password value", MOD_NAME)
             return ""
-        return stdout[0]
+        try:
+            result = subprocess.run(
+                OPENSSL_COMMAND, input=text_password + "\n",
+                text=True, encoding="utf-8", stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, check=True)
+            hashed_password = result.stdout.strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            hashed_password = ""
+        if not hashed_password:
+            logger.error("%s: Failed to hash console password", MOD_NAME)
+        return hashed_password
 
     def read_password_file(self):
         """Read contents of /etc/shadow password file and return its contents
@@ -184,12 +192,12 @@ class GnsiConsole(host_service.HostModule):
         """
         try:
             console_password_info_dict = json.loads(options[0])
-        except json.JSONDecodeError:
-            return 1, ("Failed to parse json formatted password change request: "
-                       + options[0])
+        except (json.JSONDecodeError, IndexError, TypeError):
+            return 1, "Failed to parse json formatted password change request"
 
-        if "ConsolePasswords" not in console_password_info_dict:
-            return 1, "Received invalid password request: %s" % str(console_password_info_dict)
+        if (not isinstance(console_password_info_dict, dict) or
+                not isinstance(console_password_info_dict.get("ConsolePasswords"), list)):
+            return 1, "Received invalid password request"
 
         # Return on failed to read contents of /etc/shadow file
         password_file_content_list, errstr = self.read_password_file()
@@ -201,10 +209,12 @@ class GnsiConsole(host_service.HostModule):
         for index, each_request in enumerate(console_password_info_dict["ConsolePasswords"]):
             # Skip processing the current element in input request if
             # either "name" or "password" key is missing
-            if "name" not in each_request or "password" not in each_request:
+            if (not isinstance(each_request, dict) or
+                    not isinstance(each_request.get("name"), str) or
+                    not isinstance(each_request.get("password"), str)):
                 logger.error("%s: Either name or password is not present at "
-                                 "index %d in password change request: %s"
-                                 % (MOD_NAME, index, str(console_password_info_dict)))
+                                 "index %d in password change request"
+                                 % (MOD_NAME, index))
                 continue
 
             hashed_password = self.get_hashed_password(each_request["password"])

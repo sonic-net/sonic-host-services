@@ -7,6 +7,7 @@ import sys
 import os
 import grp
 import stat
+import subprocess
 import pytest
 
 if sys.version_info >= (3, 3):
@@ -125,23 +126,46 @@ class TestGnsiConsole(object):
             assert result[0] == 1
             assert result[1] == "Failed to delete checkpoint with error: " + TEST_EXCEPTION_MESSAGE
 
-    def test_get_hashed_password_success(self):
-        with mock.patch("gnsi_console._run_command") as mock_run_command:
-            mock_run_command.return_value = (0, [TEST_HASHED_PASSWORD], [])
-            assert self.gnsi_console_module.get_hashed_password(TEST_TEXT_PASSWORD) == TEST_HASHED_PASSWORD
-            mock_run_command.assert_called_once_with(OPENSSL_COMMAND + TEST_TEXT_PASSWORD)
+    @pytest.mark.parametrize("password", [
+        TEST_TEXT_PASSWORD, " synthetic spaced password ", "synthetic'unmatched",
+        'synthetic"quote', r"synthetic\backslash", "-synthetic-option",
+        "synthetic-\u00e9", "synthetic-" + "x" * 300,
+    ])
+    def test_get_hashed_password_success(self, password):
+        with mock.patch("gnsi_console.subprocess.run") as run:
+            run.return_value.stdout = TEST_HASHED_PASSWORD + "\n"
+            assert self.gnsi_console_module.get_hashed_password(password) == TEST_HASHED_PASSWORD
+        run.assert_called_once_with(
+            ["openssl", "passwd", "-6", "-stdin"], input=password + "\n",
+            text=True, encoding="utf-8", stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True)
 
-    def test_get_hashed_password_fail(self):
-        with mock.patch("gnsi_console._run_command") as mock_run_command:
-            with mock.patch("gnsi_console.logger.error") as mock_logerror:
-              mock_run_command.return_value = (1, ["stdout test message"], ["stderr test message"])
-              assert not self.gnsi_console_module.get_hashed_password(TEST_TEXT_PASSWORD)
-              expected_log_message = "gnsi_console: Failed to get hash for given text password " \
-                                     "with stdout: ['stdout test message'], " \
-                                     "stderr: ['stderr test message']"
-              mock_logerror.assert_called_once_with(expected_log_message)
-              mock_run_command.assert_called_once_with(OPENSSL_COMMAND + TEST_TEXT_PASSWORD)
+    @pytest.mark.parametrize("error", [
+        OSError("synthetic-secret"),
+        subprocess.CalledProcessError(
+            1, ["openssl"], output="synthetic-secret", stderr="synthetic-secret"),
+        UnicodeError("synthetic-secret"),
+    ])
+    def test_get_hashed_password_fail(self, error, caplog):
+        with mock.patch("gnsi_console.subprocess.run", side_effect=error):
+            assert not self.gnsi_console_module.get_hashed_password("synthetic-secret")
+        assert "Failed to hash console password" in caplog.text
+        assert "synthetic-secret" not in caplog.text
 
+    def test_get_hashed_password_empty_output(self, caplog):
+        with mock.patch("gnsi_console.subprocess.run") as run:
+            run.return_value.stdout = ""
+            assert not self.gnsi_console_module.get_hashed_password("synthetic-secret")
+        assert "synthetic-secret" not in caplog.text
+
+    @pytest.mark.parametrize("password", [
+        "", None, 123, "synthetic\nsecret", "synthetic\rsecret", "synthetic\x00secret",
+    ])
+    def test_get_hashed_password_unsupported_input(self, password, caplog):
+        with mock.patch("gnsi_console.subprocess.run") as run:
+            assert not self.gnsi_console_module.get_hashed_password(password)
+        run.assert_not_called()
+        assert "synthetic" not in caplog.text
 
     def test_read_password_file_success(self):
         with mock.patch("gnsi_console.open") as mock_open:
@@ -227,7 +251,7 @@ class TestGnsiConsole(object):
             mock_os.path.isfile.return_value = True
             result = self.gnsi_console_module.set([TEST_INVALID_PASSWORD_CHANGE_REQEST])
             assert result[0] == 1
-            assert result[1] == "Failed to parse json formatted password change request: " + TEST_INVALID_PASSWORD_CHANGE_REQEST
+            assert result[1] == "Failed to parse json formatted password change request"
             mock_os.path.isfile.assert_called_once_with(PASSWD_FILE_CHECKPOINT_FILE)
 
     def test_set_fail_key_not_present(self):
@@ -235,7 +259,7 @@ class TestGnsiConsole(object):
             mock_os.path.isfile.return_value = True
             result = self.gnsi_console_module.set([TEST_RANDOM_PASSWORD_CHANGE_REQEST])
             assert result[0] == 1
-            assert result[1] == "Received invalid password request: %s" % str(json.loads(TEST_RANDOM_PASSWORD_CHANGE_REQEST))
+            assert result[1] == "Received invalid password request"
             mock_os.path.isfile.assert_called_once_with(PASSWD_FILE_CHECKPOINT_FILE)
 
     def test_set_read_password_failed(self):
@@ -382,6 +406,40 @@ class TestGnsiConsoleFiles:
         self.fchown.assert_any_call(mock.ANY, 0, shadow_gid)
         if os.geteuid() == 0:
             assert (metadata.st_uid, metadata.st_gid) == (0, shadow_gid)
+
+    @pytest.mark.parametrize("payload", [
+        '{"ConsolePasswords":[{"name":"root","password":"synthetic-secret"}]',
+        json.dumps({"Unexpected": "synthetic-secret"}),
+        json.dumps({"ConsolePasswords": "synthetic-secret"}),
+        json.dumps(["synthetic-secret"]),
+        "null",
+    ])
+    def test_invalid_requests_do_not_disclose_passwords(self, payload, caplog):
+        assert self.console.create_checkpoint([""])[0] == 0
+        result = self.console.set([payload])
+        assert result[0] == 1
+        assert "synthetic-secret" not in result[1] + caplog.text
+        assert self.shadow.read_text() == self.original
+        assert not self.staging.exists()
+
+    def test_missing_fields_do_not_disclose_sibling_passwords(self, caplog):
+        assert self.console.create_checkpoint([""])[0] == 0
+        request = json.dumps({"ConsolePasswords": [
+            {"password": "synthetic-invalid-secret"},
+            {"name": "root", "password": "synthetic-valid-secret"},
+        ]})
+        with mock.patch.object(
+                self.console, "get_hashed_password", return_value="synthetic-hash") as hash_password:
+            assert self.console.set([request])[0] == 0
+        hash_password.assert_called_once_with("synthetic-valid-secret")
+        assert "synthetic-invalid-secret" not in caplog.text
+        assert "synthetic-valid-secret" not in caplog.text
+        assert "index 0" in caplog.text
+        assert self.shadow.read_text() == (
+            "root:synthetic-hash" + TRAILING_PASSWORD_INFO +
+            TEST_OLD_PASSWORD_FILE_CONTENT[1])
+        assert self.checkpoint.read_text() == self.original
+        self.assert_private(self.shadow)
 
     @pytest.mark.parametrize("user_name", ["alice", "alice_admin"])
     def test_rotation_updates_only_exact_username(self, user_name):
