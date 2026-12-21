@@ -202,9 +202,13 @@ class ProcDockerStats(daemon_base.DaemonBase):
            kernel_cmdline = f.read().strip().split(' ')
         enforced = 'sonic_fips=1' in kernel_cmdline or 'fips=1' in kernel_cmdline
 
-        # Check if FIPS runtime status
-        exitcode, _ = getstatusoutput_noshell_pipe(['sudo', 'openssl', 'engine', '-vv'], ['grep', '-i', 'symcryp'])
+        # Check FIPS runtime status: OpenSSL has loaded the SymCrypt provider (OpenSSL 3) or, failing that,
+        # the SymCrypt engine (OpenSSL 1.1.1 has no providers)
+        exitcode, _ = getstatusoutput_noshell_pipe(['sudo', 'openssl', 'list', '-providers'], ['grep', '-i', 'symcryptprovider'])
         enabled = not any(exitcode)
+        if not enabled:
+            exitcode, _ = getstatusoutput_noshell_pipe(['sudo', 'openssl', 'engine', '-vv'], ['grep', '-i', 'symcryp'])
+            enabled = not any(exitcode)
         update_value = {}
         update_value['timestamp'] = datetime.utcnow().isoformat()
         update_value['enforced'] = str(enforced)
