@@ -1560,7 +1560,7 @@ class NtpCfg(object):
         """Load initial NTP configuration
 
         Force load cache on init. NTP config should be taken at boot-time by
-        chrony services. So loading whole config here.
+        Chrony. So loading whole config here.
 
         Args:
             ntp_global_conf:    Global configuration
@@ -1583,6 +1583,8 @@ class NtpCfg(object):
             'servers': copy.deepcopy(ntp_server_conf),
             'keys': copy.deepcopy(ntp_key_conf)
         }
+
+        self.restart_ntp_daemon()
 
     def restart_ntp_daemon(self):
         try:
@@ -1609,9 +1611,7 @@ class NtpCfg(object):
     def ntp_global_update(self, key: str, data: dict):
         """Update NTP global configuration
 
-        The table holds NTP global configuration. It has some configs that
-        require reloading only but some other require restarting chrony daemon.
-        Handle each of them accordingly.
+        The table holds NTP global configuration, generally about where/how NTP runs.
 
         Args:
             key:        Triggered table's key. Should be always "global"
@@ -1633,9 +1633,9 @@ class NtpCfg(object):
 
         The tables holds only NTP servers config and/or NTP authentication keys
         config, so any change to those tables should cause NTP config reload.
-        It does not make sense to handle each of the separately. NTP config
-        reload takes whole configuration, so once got to this handler - cache
-        whole config.
+        With Chrony, it is technically possible to only have it do a reload than
+        a full restart when sources are being changed. This is not currently
+        implemented.
 
         Args:
             ntp_servers:    Servers config table
