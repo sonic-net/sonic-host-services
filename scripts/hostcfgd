@@ -1540,6 +1540,7 @@ class KdumpCfg(object):
             # Remote option
             run_cmd(["sonic-kdump-config", "--remote"])
 
+
 class NtpCfg(object):
     """
     NtpCfg Config Daemon
@@ -1555,7 +1556,7 @@ class NtpCfg(object):
         self.cache = {}
 
     def load(self, ntp_global_conf: dict, ntp_server_conf: dict,
-                   ntp_key_conf: dict):
+             ntp_key_conf: dict):
         """Load initial NTP configuration
 
         Force load cache on init. NTP config should be taken at boot-time by
@@ -1572,26 +1573,24 @@ class NtpCfg(object):
         if ntp_global_conf is None:
             ntp_global_conf = {}
 
-        # Force load cache on init.
-        # NTP config should be taken at boot-time by chrony
-        # services.
+        # This cache used to determine if something was changed and Chrony needed to be restarted. However, it's
+        # possible to have race conditions where this script has one view of CONFIG_DB, but then chrony-config.sh would
+        # have another view of CONFIG_DB, which means it's possible some necessary restarts get missed. As a result,
+        # restarts just happen in most cases (restarting Chrony wouldn't have too much of a negative impact in most
+        # cases).
         self.cache = {
             'global': copy.deepcopy(ntp_global_conf.get('global', {})),
             'servers': copy.deepcopy(ntp_server_conf),
             'keys': copy.deepcopy(ntp_key_conf)
         }
 
-        current_config_hash = run_cmd_output(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], log_err=False)
-        run_cmd(['/usr/bin/chrony-config.sh'])
-        new_config_hash = run_cmd_output(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], log_err=False)
-        if current_config_hash.strip() != new_config_hash.strip():
-            # There's some config diff, restart Chrony
-            try:
-                run_cmd(self.CHRONY_RESET_FAILED, True, True)
-                run_cmd(self.CHRONY_RESTART, True, True)
-            except Exception:
-                syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
-                                              'chrony service')
+    def restart_ntp_daemon(self):
+        try:
+            run_cmd(self.CHRONY_RESET_FAILED, True, True)
+            run_cmd(self.CHRONY_RESTART, True, True)
+        except Exception:
+            syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
+                                          'chrony service')
 
     def handle_ntp_source_intf_chg(self, intf_name):
         # If no ntp server configured, do nothing. Source interface will be
@@ -1605,13 +1604,7 @@ class NtpCfg(object):
             return
 
         # Just restart chrony
-        try:
-            run_cmd(self.CHRONY_RESET_FAILED, True, True)
-            run_cmd(self.CHRONY_RESTART, True, True)
-        except Exception:
-            syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
-                                          'chrony service')
-            return
+        self.restart_ntp_daemon()
 
     def ntp_global_update(self, key: str, data: dict):
         """Update NTP global configuration
@@ -1626,25 +1619,11 @@ class NtpCfg(object):
         """
 
         syslog.syslog(syslog.LOG_NOTICE, 'NtpCfg: Global configuration update')
-        if key != 'global' or self.cache.get('global', {}) == data:
-            syslog.syslog(syslog.LOG_NOTICE, 'NtpCfg: Nothing to update')
-            return
 
         syslog.syslog(syslog.LOG_INFO, f'NtpCfg: Set global config: {data}')
 
-        old_dhcp = self.cache.get(key, {}).get('dhcp')
-        old_vrf = self.cache.get(key, {}).get('vrf')
-        new_dhcp = data.get('dhcp')
-        new_vrf = data.get('vrf')
-
         # Restarting the service
-        try:
-            run_cmd(self.CHRONY_RESET_FAILED, True, True)
-            run_cmd(self.CHRONY_RESTART, True, True)
-        except Exception:
-            syslog.syslog(syslog.LOG_ERR, f'NtpCfg: Failed to restart chrony'
-                                          'service')
-            return
+        self.restart_ntp_daemon()
 
         # Update the Local Cache
         self.cache[key] = copy.deepcopy(data)
@@ -1666,11 +1645,6 @@ class NtpCfg(object):
         syslog.syslog(syslog.LOG_NOTICE, 'NtpCfg: Server/key configuration '
                                          'update')
 
-        if (self.cache.get('servers', {}) == ntp_servers and
-            self.cache.get('keys', {}) == ntp_keys):
-            syslog.syslog(syslog.LOG_NOTICE, 'NtpCfg: Nothing to update')
-            return
-
         # Pop keys values to print
         ntp_keys_print = copy.deepcopy(ntp_keys)
         for key in ntp_keys_print:
@@ -1680,13 +1654,7 @@ class NtpCfg(object):
         syslog.syslog(syslog.LOG_INFO, f'NtpCfg: Set keys: {ntp_keys_print}')
 
         # Restarting the service
-        try:
-            run_cmd(self.CHRONY_RESET_FAILED, True, True)
-            run_cmd(self.CHRONY_RESTART, True, True)
-        except Exception:
-            syslog.syslog(syslog.LOG_ERR, 'NtpCfg: Failed to restart '
-                                          'chrony service')
-            return
+        self.restart_ntp_daemon()
 
         # Updating the cache
         self.cache['servers'] = copy.deepcopy(ntp_servers)
