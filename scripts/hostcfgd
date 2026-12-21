@@ -1726,6 +1726,9 @@ class PamLimitsCfg(object):
         if ssh_server_policies is not None:
             max_sess_cfg = ssh_server_policies.get('max_sessions', 0)
             self.max_sessions = max_sess_cfg if max_sess_cfg != 0 else None
+        else:
+            # SSH_SERVER|POLICIES row deleted: drop the old limit
+            self.max_sessions = None
 
     # Read localhost config
     def read_localhost_config(self, localhost):
