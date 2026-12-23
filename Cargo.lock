@@ -706,9 +706,9 @@ dependencies = [
 
 [[package]]
 name = "syslog-tracing"
-version = "0.3.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d349bc2df408b4bf656709a29643641cef7f1795d708f88b105c626a8f64f6e4"
+checksum = "b64e4bea816cc96d55a029c5f2edd67b9292e4ea8ae49fdc9c59b23ecd25aaf7"
 dependencies = [
  "libc",
  "tracing-core",
