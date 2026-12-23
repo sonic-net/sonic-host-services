@@ -7,9 +7,9 @@ import sys
 import subprocess
 import syslog
 import signal
-import jinja2
 import time
 from sonic_py_common import device_info
+from sonic_py_common.feature_config import FEATURE_STATES, FeatureConfigError, resolve_feature_value
 from swsscommon.swsscommon import ConfigDBConnector, DBConnector, Table, SonicDBConfig
 from swsscommon import swsscommon
 
@@ -84,40 +84,19 @@ class Feature(object):
             raise ValueError(err_str)
 
         self.name = feature_name
-        self.state = self._get_feature_table_key_render_value(feature_cfg.get('state'), device_config or {}, ['enabled', 'disabled', 'always_enabled', 'always_disabled'])
+        device_config = device_config or {}
+        self.state = (
+            resolve_feature_value(feature_name, 'state', feature_cfg['state'], device_config)
+            if 'state' in feature_cfg else None
+        )
         self.auto_restart = feature_cfg.get('auto_restart', 'disabled')
-        self.delayed = safe_eval(self._get_feature_table_key_render_value(feature_cfg.get('delayed', 'False'), device_config or {}, ['True', 'False']))
-        self.has_global_scope = safe_eval(self._get_feature_table_key_render_value(feature_cfg.get('has_global_scope', 'True'), device_config or {}, ['True', 'False']))
-        self.has_per_asic_scope = safe_eval(self._get_feature_table_key_render_value(feature_cfg.get('has_per_asic_scope', 'False'), device_config or {}, ['True', 'False']))
+        self.delayed = resolve_feature_value(
+            feature_name, 'delayed', feature_cfg.get('delayed', 'False'), device_config) == 'True'
+        self.has_global_scope = resolve_feature_value(
+            feature_name, 'has_global_scope', feature_cfg.get('has_global_scope', 'True'), device_config) == 'True'
+        self.has_per_asic_scope = resolve_feature_value(
+            feature_name, 'has_per_asic_scope', feature_cfg.get('has_per_asic_scope', 'False'), device_config) == 'True'
         self.has_per_dpu_scope = safe_eval(feature_cfg.get('has_per_dpu_scope', 'False'))
-
-    def _get_feature_table_key_render_value(self, configuration, device_config, expected_values):
-        """ Returns the target value for the feature by rendering the configuration as J2 template.
-
-        Args:
-            configuration (str): Feature Table value from CONFIG_DB for given key
-            device_config (dict): DEVICE_METADATA section of CONFIG_DB and populated Device Running Metadata
-            expected_values (list): Expected set of Feature Table value for given key
-        Returns:
-            (str): Target feature table value for given key
-        """
-
-        if configuration is None:
-            return None
-
-        template = jinja2.Template(configuration)
-        target_value = template.render(device_config)
-
-        # YANG mandates boolean values are "true" and "false" but this code otherwise expects
-        # python "True" and "False" so map accordingly.  This then gets passed to ast.literal_eval()
-        # to convert it into an actual boolean, so it needs to be in the python case.
-        # Normalize case and map boolean strings to Python boolean strings
-        boolean_mapping = {"true": "True", "false": "False"}
-        target_value = boolean_mapping.get(target_value.lower(), target_value)
-
-        if target_value not in expected_values:
-            raise ValueError('Invalid value rendered for feature {}: {}'.format(self.name, target_value))
-        return target_value
 
     def compare_state(self, feature_name, feature_cfg):
         if self.name != feature_name or not isinstance(feature_cfg, dict):
@@ -259,7 +238,11 @@ class FeatureHandler(object):
         device_config.update(self._device_config)
         device_config.update(self._device_running_config)
 
-        feature = Feature(feature_name, feature_cfg, device_config)
+        try:
+            feature = Feature(feature_name, feature_cfg, device_config)
+        except FeatureConfigError as error:
+            syslog.syslog(syslog.LOG_ERR, str(error))
+            return
         self._cached_config.setdefault(feature_name, Feature(feature_name, {}))
 
         # Change auto-restart configuration first.
@@ -298,6 +281,7 @@ class FeatureHandler(object):
         # Phase 1: Write all systemd configs and cache features
         syslog.syslog(syslog.LOG_INFO, "Writing systemd configs")
         configured_features = set()
+        valid_features = []
         for feature_name in feature_table.keys():
             if not feature_name:
                 syslog.syslog(syslog.LOG_WARNING, "Feature is None")
@@ -306,8 +290,13 @@ class FeatureHandler(object):
             device_config = {}
             device_config.update(self._device_config)
             device_config.update(self._device_running_config)
-            feature = Feature(feature_name, feature_table[feature_name], device_config)
+            try:
+                feature = Feature(feature_name, feature_table[feature_name], device_config)
+            except FeatureConfigError as error:
+                syslog.syslog(syslog.LOG_ERR, str(error))
+                continue
 
+            valid_features.append(feature_name)
             self._cached_config.setdefault(feature_name, feature)
             if self.update_systemd_config(feature, reload=False):
                 configured_features.add(feature_name)
@@ -318,10 +307,7 @@ class FeatureHandler(object):
 
         # Phase 2: Start/stop services without daemon-reloads
         syslog.syslog(syslog.LOG_INFO, "Restarting services")
-        for feature_name in feature_table.keys():
-            if not feature_name:
-                syslog.syslog(syslog.LOG_WARNING, "Feature is None")
-                continue
+        for feature_name in valid_features:
             feature = self._cached_config[feature_name]
             self.update_feature_state(feature)
             self.sync_feature_scope(feature)
@@ -782,7 +768,7 @@ class FeatureHandler(object):
             tbl.set(feature.name, [('state', state)])
     
     def _feature_state_is_template(self, feature_state):
-        return feature_state not in ('always_enabled', 'always_disabled', 'disabled', 'enabled')
+        return feature_state not in FEATURE_STATES
 
     def _feature_state_is_immutable(self, feature_state):
         return feature_state in ('always_enabled', 'always_disabled')
