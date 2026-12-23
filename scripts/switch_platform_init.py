@@ -256,7 +256,7 @@ class SwitchPlatformInit:
     self.state_db.hset(SW_COMP_INFO_BOOTLOADER, TYPE, BOOT_LOADER_UC)
 
   def get_bios_version(self) -> str:
-    """Get the platform BIOS version, falling back to the DMI version."""
+    """Get the platform BIOS version, falling back to DMI and then N/A."""
     try:
       import sonic_platform
 
@@ -268,7 +268,17 @@ class SwitchPlatformInit:
             return bios_version
     except Exception as error:
       logger.warning("Unable to read BIOS version from platform API: %s", error)
-    return self.run_command(["cat", BIOS_VERSION_FILE])
+
+    # Firmware without SMBIOS tables may not expose DMI entries in sysfs.
+    try:
+      with open(BIOS_VERSION_FILE, "r") as f:
+        bios_version = f.read().strip()
+    except (OSError, ValueError) as error:
+      logger.warning(
+          "Unable to read BIOS version from %s: %s", BIOS_VERSION_FILE, error
+      )
+      return NOT_APPLICABLE
+    return bios_version or NOT_APPLICABLE
 
   def populate_active_network_stack(self) -> None:
     """Write SW comp info elements to STATE_DB: SW_COMP_INFO|network_stack0
