@@ -2395,14 +2395,8 @@ class BannerCfg(object):
             # Nothing to handle
             return
 
-        update_required = False
         # Check with cache
-        for k,v in data.items():
-            if v != self.cache.get(k):
-                update_required = True
-                break
-
-        if update_required == False:
+        if data == self.cache:
             return
 
         try:
@@ -2413,8 +2407,8 @@ class BannerCfg(object):
             return
 
         # Update cache
-        for k,v in data.items():
-            self.cache[k] = v
+        self.cache.clear()
+        self.cache.update(data)
 
 class LoggingCfg(object):
     """Logging Config Daemon

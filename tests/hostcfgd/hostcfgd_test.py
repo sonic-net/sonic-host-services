@@ -691,6 +691,43 @@ class TestBannerCfg:
 
         mock_run_cmd.assert_has_calls([call(['systemctl', 'restart', 'banner-config'], True, True)])
 
+    @mock.patch('hostcfgd.run_cmd')
+    def test_banner_message_deleted_row_clears_cache(self, mock_run_cmd):
+        banner_cfg = hostcfgd.BannerCfg()
+        banner_cfg.cache = {
+            'state': 'enabled',
+            'login': 'AUTHORIZED USE ONLY',
+            'motd': 'Maintenance notice',
+            'logout': 'Session ended',
+        }
+
+        banner_cfg.banner_message('global', {})
+
+        mock_run_cmd.assert_called_once_with(
+            ['systemctl', 'restart', 'banner-config'], True, True)
+        assert banner_cfg.cache == {}
+
+    @mock.patch('hostcfgd.run_cmd')
+    def test_banner_message_deleted_field_clears_cache_entry(self, mock_run_cmd):
+        banner_cfg = hostcfgd.BannerCfg()
+        banner_cfg.cache = {
+            'state': 'enabled',
+            'login': 'AUTHORIZED USE ONLY',
+            'motd': 'Maintenance notice',
+        }
+
+        banner_cfg.banner_message('global', {
+            'state': 'enabled',
+            'login': 'AUTHORIZED USE ONLY',
+        })
+
+        mock_run_cmd.assert_called_once_with(
+            ['systemctl', 'restart', 'banner-config'], True, True)
+        assert banner_cfg.cache == {
+            'state': 'enabled',
+            'login': 'AUTHORIZED USE ONLY',
+        }
+
 
 class TestMemoryStatisticsCfgd(TestCase):
     """Test suite for MemoryStatisticsCfg class which handles memory statistics configuration and daemon management."""
