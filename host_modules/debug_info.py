@@ -20,6 +20,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import tempfile
 
 from host_modules import host_service
 from utils.sonic_db_utils import SonicDbUtils
@@ -200,6 +201,40 @@ class DebugArtifactCollector(host_service.HostModule):
     return total
 
   @staticmethod
+  def _replace_persistent_artifact(source: str, artifact_name: str) -> None:
+    """Make source the only artifact in NONVOLATILE_ARTIFACT_DIR.
+
+    The copy goes to a temporary name in the same directory and is renamed
+    into place, so a failed copy leaves the previous artifact as it was.
+    """
+    descriptor, staging = tempfile.mkstemp(
+        prefix=".partial-", dir=NONVOLATILE_ARTIFACT_DIR)
+    os.close(descriptor)
+    try:
+      shutil.copy(source, staging)
+      os.replace(staging,
+                 os.path.join(NONVOLATILE_ARTIFACT_DIR, artifact_name))
+    except BaseException:
+      try:
+        os.unlink(staging)
+      except OSError:
+        pass
+      raise
+
+    for name in os.listdir(NONVOLATILE_ARTIFACT_DIR):
+      if name == artifact_name:
+        continue
+      path = os.path.join(NONVOLATILE_ARTIFACT_DIR, name)
+      try:
+        if os.path.isdir(path) and not os.path.islink(path):
+          shutil.rmtree(path)
+        else:
+          os.unlink(path)
+      except OSError as e:
+        logger.warning(
+            f"fail to remove previous persistent artifact {path}: {e}")
+
+  @staticmethod
   def _save_persistent_storage(artifact_name: str) -> None:
     if os.path.isfile(NONVOLATILE_TMP_FLAG):
       logger.warning(
@@ -220,23 +255,28 @@ class DebugArtifactCollector(host_service.HostModule):
       logger.warning(f"path {host_artifact_name} did not exist")
       return
 
-    # Check before removing the previous persistent artifact, so that a save
-    # that cannot happen does not lose it. The previous artifact is removed to
-    # make room for the new one, so its space counts as free.
+    # Check before touching the previous persistent artifact, so that a save
+    # that cannot happen does not lose it. The previous artifact makes way for
+    # the new one, so its space counts as free.
+    required = NONVOLATILE_STORAGE_REQUIRED + artifact_size
     _, _, free = shutil.disk_usage(NONVOLATILE_PARTITION)
-    free += DebugArtifactCollector._dir_size(NONVOLATILE_ARTIFACT_DIR)
-    if free < NONVOLATILE_STORAGE_REQUIRED + artifact_size:
+    reclaimable = DebugArtifactCollector._dir_size(NONVOLATILE_ARTIFACT_DIR)
+    if free + reclaimable < required:
       logger.warning(
           f"free space remaining on {NONVOLATILE_PARTITION}, "
-          f"is less than {NONVOLATILE_STORAGE_REQUIRED + artifact_size}:{free}. "
+          f"is less than {required}:{free + reclaimable}. "
           f"Not saving artifacts to persistent storage")
       return
 
-    shutil.rmtree(NONVOLATILE_ARTIFACT_DIR, ignore_errors=True)
+    # Keep the previous artifact until the new one is in place, unless the
+    # new one only fits once the previous one is gone.
+    if free < required:
+      shutil.rmtree(NONVOLATILE_ARTIFACT_DIR, ignore_errors=True)
 
     try:
       DebugArtifactCollector._prepare_artifact_directory(NONVOLATILE_ARTIFACT_DIR)
-      shutil.copy(host_artifact_name, os.path.join(NONVOLATILE_ARTIFACT_DIR, artifact_name))
+      DebugArtifactCollector._replace_persistent_artifact(
+          host_artifact_name, artifact_name)
     except Exception as e:
       logger.warning(f"fail to copy artifact to persistent storage: {e}")
  
