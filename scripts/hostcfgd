@@ -2369,15 +2369,7 @@ class BannerCfg(object):
 
         # Force load banner messages.
         # Login messages show be taken at boot-time by SSH daemon.
-        state_data = banner_messages_config.get("state", {})
-        login_data = banner_messages_config.get("login", {})
-        motd_data = banner_messages_config.get("motd", {})
-        logout_data = banner_messages_config.get("logout", {})
-
-        self.banner_message("state", state_data)
-        self.banner_message("login", login_data)
-        self.banner_message("motd", motd_data)
-        self.banner_message("logout", logout_data)
+        self.banner_message("global", banner_messages_config.get("global", {}))
 
     def banner_message(self, key, data):
         """

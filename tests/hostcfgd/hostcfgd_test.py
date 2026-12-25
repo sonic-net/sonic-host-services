@@ -728,6 +728,25 @@ class TestBannerCfg:
             'login': 'AUTHORIZED USE ONLY',
         }
 
+    @mock.patch('hostcfgd.run_cmd')
+    def test_banner_load_then_deleted_row_restarts(self, mock_run_cmd):
+        banner_cfg = hostcfgd.BannerCfg()
+        global_cfg = {
+            'state': 'enabled',
+            'login': 'AUTHORIZED USE ONLY',
+            'motd': 'Maintenance notice',
+            'logout': 'Session ended',
+        }
+
+        banner_cfg.load({'global': dict(global_cfg)})
+        assert banner_cfg.cache == global_cfg
+
+        banner_cfg.banner_message('global', {})
+
+        restart = call(['systemctl', 'restart', 'banner-config'], True, True)
+        assert mock_run_cmd.call_args_list == [restart, restart]
+        assert banner_cfg.cache == {}
+
 
 class TestMemoryStatisticsCfgd(TestCase):
     """Test suite for MemoryStatisticsCfg class which handles memory statistics configuration and daemon management."""
