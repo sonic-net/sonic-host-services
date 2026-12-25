@@ -1,11 +1,16 @@
 from __future__ import print_function
+import os
 import sys
 from setuptools import setup
 import pkg_resources
 from packaging import version
 
+# Runtime dependencies, one per line; BUILD.bazel reads the same file
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'install-requirements.txt')) as f:
+    dependencies = f.read().splitlines()
+
 # sonic_dependencies, version requirement only supports '>='
-sonic_dependencies = ['sonic-py-common', 'sonic-utilities']
+sonic_dependencies = [d for d in dependencies if d.startswith('sonic-')]
 for package in sonic_dependencies:
     try:
         package_dist = pkg_resources.get_distribution(package.split(">=")[0])
@@ -52,14 +57,7 @@ setup(
         'scripts/ldap.py',
         'scripts/console-monitor'
     ],
-    install_requires = [
-        'dbus-python',
-        'systemd-python',
-        'Jinja2>=2.10',
-        'PyGObject',
-        'pycairo==1.29.2',
-        'psutil'
-    ] + sonic_dependencies,
+    install_requires = dependencies,
     setup_requires = [
         'pytest-runner',
         'wheel'

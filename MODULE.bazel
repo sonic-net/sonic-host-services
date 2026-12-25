@@ -7,6 +7,11 @@ bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "tar.bzl", version = "0.10.5.sonic.2")
 bazel_dep(name = "sonic-build-infra", version = "0.0.45-77ef625a4ddafc8cdc15f3cc6aee31eabac8a5de", repo_name = "sonic_build_infra")
+single_version_override(
+    module_name = "sonic-build-infra",
+    patches = ["//:site-packages-requires-file.patch"],
+    patch_strip = 1,
+)
 bazel_dep(name = "sonic-rust-deps", version = "0.0.5-4064a814e8530300a7acbad4a9aff0621e2fb98e", repo_name = "sonic_rust_deps")
 bazel_dep(name = "sonic-swss-common", version = "0.0.9-3caa533cb5c66366cf63949204dcdb0b1edfcf96", repo_name = "sonic_swss_common")
 bazel_dep(name = "bazel_skylib", version = "1.9.0")
