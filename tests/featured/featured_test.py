@@ -121,7 +121,7 @@ class TestFeatureHandler(TestCase):
 
                 with open(feature_systemd_config_file_path) as systemd_config_file:
                     status = systemd_config_file.read().strip()
-                    if device_type == 'SpineRouter' and is_dependent_feature:
+                    if is_dependent_feature:
                         assert status == '[Service]\nRestart=no'
                     else:
                         assert status == '[Service]\nRestart={}'.format(truth_table[auto_restart_status])
@@ -467,7 +467,11 @@ class TestFeatureHandler(TestCase):
         """Verify the log shows how auto_restart maps to the written systemd value."""
         test_cases = [
             ('teamd', 'FixedSwitch', 'enabled', 'always'),
+            ('swss', 'ToRRouter', 'enabled', 'always'),
             ('syncd', 'SpineRouter', 'enabled', 'no'),
+            ('syncd', 'ToRRouter', 'enabled', 'no'),
+            ('syncd', 'LeafRouter', 'disabled', 'no'),
+            ('gbsyncd', 'ToRRouter', 'enabled', 'no'),
         ]
 
         for feature_name, device_type, auto_restart, written_restart in test_cases:
@@ -485,11 +489,12 @@ class TestFeatureHandler(TestCase):
                 with mock.patch.object(feature_handler, 'get_multiasic_feature_instances',
                                        return_value=([feature_name], ['service'])), \
                      mock.patch('featured.os.path.exists', return_value=True), \
-                     mock.patch('builtins.open', mock.mock_open()), \
+                     mock.patch('builtins.open', mock.mock_open()) as mock_file, \
                      mock.patch('featured.syslog.syslog') as mock_syslog:
                     feature_handler.update_systemd_config(feature, reload=False)
 
                 mock_syslog.assert_any_call(featured.syslog.LOG_INFO, expected_log)
+                mock_file().write.assert_called_once_with(f"[Service]\nRestart={written_restart}\n")
 
     def test_sync_state_field_empty_table(self):
         """With no features, daemon-reload still fires and no services are started."""
