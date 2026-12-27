@@ -1,0 +1,8 @@
+dbus-python
+systemd-python
+Jinja2>=2.10
+PyGObject
+pycairo==1.29.2
+psutil
+sonic-py-common
+sonic-utilities
