@@ -648,7 +648,7 @@ class TestHostcfgdSSHServerRestoreDefaults(TestCase):
         self.config_dir = output_path + "/" + self._testMethodName
         shutil.rmtree(self.config_dir, ignore_errors=True)
         os.makedirs(self.config_dir)
-        self.image_conf = sample_output_path + "/SSH_SERVER/sshd_config.old"
+        self.image_conf = sample_output_path + "/SSH_SERVER_LISTEN_ADDRESSES/sshd_config.old"
         shutil.copyfile(self.image_conf, self.config_dir + "/sshd_config")
         hostcfgd.SSH_CONFG = self.config_dir + "/sshd_config"
         hostcfgd.SSH_CONFG_TMP = hostcfgd.SSH_CONFG + ".tmp"
@@ -759,7 +759,7 @@ class TestHostcfgdSSHServerRestoreDefaults(TestCase):
         ssh_server.policies_update('POLICIES', {"authentication_retries": "5"})
         self.mock_run_cmd.assert_called_once()
 
-    def test_listen_addresses_removed_restores_commented_default(self):
+    def test_listen_addresses_removed_restores_image_default(self):
         with mock.patch.object(hostcfgd, 'get_dut_ip_addresses', return_value={"10.0.0.1"}):
             ssh_server = hostcfgd.SshServer()
             ssh_server.policies_update('POLICIES', {"listen_addresses": ["10.0.0.1"]})
@@ -769,12 +769,19 @@ class TestHostcfgdSSHServerRestoreDefaults(TestCase):
         self.assertEqual(self._read(hostcfgd.SSH_CONFG), self._read(self.image_conf))
 
     def test_empty_listen_addresses_kept_across_restart(self):
-        with mock.patch.object(hostcfgd, 'get_dut_ip_addresses', return_value={"10.0.0.1"}):
-            hostcfgd.SshServer().policies_update('POLICIES', {"listen_addresses": ["10.0.0.1"]})
-        self.assertEqual(self._lines(hostcfgd.SSH_CONFG, "ListenAddress"), ["ListenAddress 10.0.0.1"])
+        expected = ["ListenAddress 10.0.0.1", "ListenAddress 10.0.0.2"]
+        with mock.patch.object(hostcfgd, 'get_dut_ip_addresses', return_value={"10.0.0.1", "10.0.0.2"}):
+            hostcfgd.SshServer().policies_update('POLICIES', {"listen_addresses": ["10.0.0.1", "10.0.0.2"]})
+        self.assertEqual(self._lines(hostcfgd.SSH_CONFG, "ListenAddress"), expected)
 
-        hostcfgd.SshServer().load({'POLICIES': {"listen_addresses": [""]}})
-        self.assertEqual(self._lines(hostcfgd.SSH_CONFG, "ListenAddress"), ["ListenAddress 10.0.0.1"])
+        ssh_server = hostcfgd.SshServer()
+        ssh_server.load({'POLICIES': {"listen_addresses": [""]}})
+        self.assertEqual(self._lines(hostcfgd.SSH_CONFG, "ListenAddress"), expected)
+
+        self.mock_run_cmd.reset_mock()
+        ssh_server.policies_update('POLICIES', {"listen_addresses": [""]})
+        self.assertEqual(self._lines(hostcfgd.SSH_CONFG, "ListenAddress"), expected)
+        self.mock_run_cmd.assert_not_called()
 
     def test_invalid_update_keeps_current_config(self):
         ssh_server = hostcfgd.SshServer()

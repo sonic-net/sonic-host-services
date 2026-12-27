@@ -1309,7 +1309,8 @@ class SshServer(object):
         sed_cmd = 'i' if mode == 'before' else 'a'
         modify_single_file_inplace(SSH_CONFG_TMP, ['-E', "/^(#)?ListenAddress .*$/d"])
 
-        for addr in addresses:
+        # Each insert lands above the previous one.
+        for addr in reversed(addresses):
             modify_single_file_inplace(SSH_CONFG_TMP, [f'{line_num} {sed_cmd} ListenAddress {addr}'])
 
     def _ensure_default_conf(self):

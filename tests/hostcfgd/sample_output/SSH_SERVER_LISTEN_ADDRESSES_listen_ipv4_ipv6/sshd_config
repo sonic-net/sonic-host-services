@@ -12,8 +12,8 @@
 
 Port 22
 #AddressFamily any
-ListenAddress fe80::1
 ListenAddress 10.0.0.1
+ListenAddress fe80::1
 
 #HostKey /etc/ssh/ssh_host_rsa_key
 #HostKey /etc/ssh/ssh_host_ecdsa_key
