@@ -1106,8 +1106,10 @@ class ControlPlaneAclManager(logger.Logger):
     def get_bfd_iptable_commands(self, namespace):
         iptables_cmds = []
         # Add iptables/ip6tables commands to allow all BFD singlehop and multihop sessions
-        iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + self.exclude_mgmt_port(['iptables', '-I', 'INPUT', '2', '-p', 'udp', '-m', 'multiport', '--dports', '3784,4784', '-j', 'ACCEPT']))
-        iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + self.exclude_mgmt_port(['ip6tables', '-I', 'INPUT', '2', '-p', 'udp', '-m', 'multiport', '--dports', '3784,4784', '-j', 'ACCEPT']))
+        # 3785 is BFD echo. bfdd receives IPv6 echo on a UDP socket, behind ip6tables. On Linux, FRR receives
+        # IPv4 echo on an AF_PACKET socket, ahead of iptables; 3785 is in the IPv4 rule so both families match.
+        iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + self.exclude_mgmt_port(['iptables', '-I', 'INPUT', '2', '-p', 'udp', '-m', 'multiport', '--dports', '3784,3785,4784', '-j', 'ACCEPT']))
+        iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + self.exclude_mgmt_port(['ip6tables', '-I', 'INPUT', '2', '-p', 'udp', '-m', 'multiport', '--dports', '3784,3785,4784', '-j', 'ACCEPT']))
         return iptables_cmds
 
     def allow_bfd_protocol(self, namespace):
