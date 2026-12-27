@@ -548,6 +548,56 @@ class TestHostcfgdSSHServerListenAddresses(SshServerCheckConfigMixin, TestCase):
             for call in mock_syslog.call_args_list))
 
 
+class TestHostcfgdPamLimitsMaxSessions(TestCase):
+    """ PamLimitsCfg renders SSH_SERVER|POLICIES max_sessions as the
+        maxsyslogins line of limits.conf. """
+    # Same maxsyslogins rule as the limits.conf.j2 template in the image
+    LIMITS_TEMPLATE = (
+        "{% if max_sessions and max_sessions | int > 0 %}\n"
+        "*       -       maxsyslogins    {{ max_sessions }}\n"
+        "{% endif %}\n")
+
+    def setUp(self):
+        config_dir = output_path + "/pam_limits_max_sessions"
+        shutil.rmtree(config_dir, ignore_errors=True)
+        os.makedirs(config_dir)
+        files = {
+            'LIMITS_CONF_TEMPLATE': config_dir + "/limits.conf.j2",
+            'PAM_LIMITS_CONF_TEMPLATE': config_dir + "/pam_limits.j2",
+            'LIMITS_CONF': config_dir + "/limits.conf",
+            'PAM_LIMITS_CONF': config_dir + "/pam-limits-conf",
+        }
+        with open(files['LIMITS_CONF_TEMPLATE'], 'w') as f:
+            f.write(self.LIMITS_TEMPLATE)
+        with open(files['PAM_LIMITS_CONF_TEMPLATE'], 'w') as f:
+            f.write("")
+        for name, path in files.items():
+            patcher = mock.patch.object(hostcfgd, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.limits_conf = files['LIMITS_CONF']
+
+    def _maxsyslogins_lines(self):
+        with open(self.limits_conf) as f:
+            return [line.split() for line in f if 'maxsyslogins' in line]
+
+    def test_policies_row_deleted_removes_maxsyslogins(self):
+        """ Deleting the whole SSH_SERVER|POLICIES row removes the
+            maxsyslogins line without a hostcfgd restart. """
+        MockConfigDb.set_config_db({
+            'DEVICE_METADATA': {'localhost': {'hwsku': 'Force10-S6000', 'type': 'ToRRouter'}},
+            'SSH_SERVER': {'POLICIES': {'max_sessions': '5'}},
+        })
+        pam_limits = hostcfgd.PamLimitsCfg(MockConfigDb())
+        pam_limits.update_config_file()
+        self.assertEqual(self._maxsyslogins_lines(), [['*', '-', 'maxsyslogins', '5']])
+
+        del MockConfigDb.CONFIG_DB['SSH_SERVER']['POLICIES']
+        pam_limits.update_config_file()
+        self.assertEqual(self._maxsyslogins_lines(), [])
+        self.assertIsNone(pam_limits.max_sessions)
+
+
 class TestGetDutIpAddresses(TestCase):
     """ Direct unit tests for get_dut_ip_addresses() (ADO 29390131),
         exercising the real psutil.net_if_addrs() parsing logic rather
