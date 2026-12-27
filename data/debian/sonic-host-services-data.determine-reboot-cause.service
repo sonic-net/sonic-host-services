@@ -1,12 +1,13 @@
 [Unit]
 Description=Reboot cause determination service
-Requires=rc-local.service database.service
+Requires=rc-local.service
 After=rc-local.service database.service
-Wants=process-reboot-cause.service
+Wants=process-reboot-cause.service database.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/bin/sh -c 'for i in $$(seq 1 90); do test -s /var/run/redis/sonic-db/database_config.json && exit 0; sleep 1; done; exit 1'
 ExecStart=/usr/local/bin/determine-reboot-cause
 
 [Install]
