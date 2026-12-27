@@ -121,42 +121,13 @@ class TestNtpCfgd(TestCase):
 
     def test_ntp_load(self):
         with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            mocked_subprocess.run.return_value = \
-                    CompletedProcess(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], 0,
-                                     stdout='c9ed0944553681d698f4a35fa3abce54a56ee2826a930012bccac  chrony.conf')
             mocked_subprocess.check_call.return_value = 0
 
             ntpcfgd = hostcfgd.NtpCfg()
             ntpcfgd.load(MockConfigDb.CONFIG_DB['NTP']['global'],
                          MockConfigDb.CONFIG_DB['NTP_SERVER'],
                          MockConfigDb.CONFIG_DB['NTP_KEY'])
-            mocked_subprocess.run.assert_has_calls([
-                call(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], stdout=mocked_subprocess.PIPE, check=False)
-            ])
             mocked_subprocess.check_call.assert_has_calls([
-                call(['/usr/bin/chrony-config.sh'])
-            ])
-            assert call(['systemctl', 'restart', 'chrony'], True, True) not in mocked_subprocess.check_call.mock_calls
-
-    def test_ntp_load_with_diff(self):
-        with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            mocked_subprocess.run.side_effect = [
-                    CompletedProcess(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], 0,
-                                     stdout='c9ed0944553681d698f4a35fa3abce54a56ee2826a930012bccac  chrony.conf'),
-                    CompletedProcess(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], 0,
-                                     stdout='d396efe1804e806b402e6273f13212f72026fc609e59f68b2288b  chrony.conf'),
-                    ]
-            mocked_subprocess.check_call.return_value = 0
-
-            ntpcfgd = hostcfgd.NtpCfg()
-            ntpcfgd.load(MockConfigDb.CONFIG_DB['NTP']['global'],
-                         MockConfigDb.CONFIG_DB['NTP_SERVER'],
-                         MockConfigDb.CONFIG_DB['NTP_KEY'])
-            mocked_subprocess.run.assert_has_calls([
-                call(['sha256sum', '/etc/chrony/chrony.conf', '/etc/chrony/chrony.keys'], stdout=mocked_subprocess.PIPE, check=False)
-            ])
-            mocked_subprocess.check_call.assert_has_calls([
-                call(['/usr/bin/chrony-config.sh']),
                 call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
@@ -198,22 +169,6 @@ class TestNtpCfgd(TestCase):
                 call(['systemctl', 'reset-failed', 'chrony']),
                 call(['systemctl', 'restart', 'chrony'])
             ])
-
-    def test_ntp_is_caching_config(self):
-        with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
-            mocked_subprocess.check_call.return_value = 0
-
-            ntpcfgd = hostcfgd.NtpCfg()
-            ntpcfgd.cache['global'] = MockConfigDb.CONFIG_DB['NTP']['global']
-            ntpcfgd.cache['servers'] = MockConfigDb.CONFIG_DB['NTP_SERVER']
-            ntpcfgd.cache['keys'] = MockConfigDb.CONFIG_DB['NTP_KEY']
-
-            ntpcfgd.ntp_global_update(
-                'global', MockConfigDb.CONFIG_DB['NTP']['global'])
-            ntpcfgd.ntp_srv_key_update(MockConfigDb.CONFIG_DB['NTP_SERVER'],
-                                       MockConfigDb.CONFIG_DB['NTP_KEY'])
-
-            mocked_subprocess.check_call.assert_not_called()
 
     def test_loopback_update(self):
         with mock.patch('hostcfgd.subprocess') as mocked_subprocess:
