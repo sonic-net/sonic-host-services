@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 
 from host_modules import host_service
 
@@ -33,9 +34,19 @@ class Glome(host_service.HostModule):
     config.set('service', 'key', str(payload['key']))
     config.set('service', 'key-version', str(payload['key_version']))
     config.set('service', 'url-prefix', str(payload['url_prefix']))
-    with file_path.open('w') as f:
-      config.write(f)
-    os.chmod(file_path, stat.S_IRUSR | stat.S_IWUSR)
+    # Publish the new key only after the write and permission change succeed.
+    tmp = tempfile.NamedTemporaryFile(mode='w', dir=file_path.parent, delete=False)
+    try:
+      with tmp:
+        config.write(tmp)
+        os.fchmod(tmp.fileno(), stat.S_IRUSR | stat.S_IWUSR)
+      os.replace(tmp.name, file_path)
+    except BaseException:
+      try:
+        self._remove_config_file(tmp.name)
+      except OSError as cleanup_error:
+        logger.warning('Could not remove staged GLOME file: %s', cleanup_error)
+      raise
 
   @host_service.method(
       host_service.bus_name(MOD_NAME), in_signature='s', out_signature='is'
