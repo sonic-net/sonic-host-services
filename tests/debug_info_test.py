@@ -290,3 +290,21 @@ class TestDebugArtifactCollector:
             )
             DebugArtifactCollector._collect_teamdctl_data(self.base_path)
         mock_warn.assert_called()
+
+    def test_check_methods_delegate(self):
+        with mock.patch("debug_info.DebugArtifactCollector.get_device_metadata",
+                        return_value=("lab-switch", "board")), \
+             mock.patch("debug_info.diag_collect.start",
+                        return_value=(0, '{"job": "x"}')) as mock_start, \
+             mock.patch("debug_info.diag_collect.status",
+                        return_value=(0, "READY")) as mock_status, \
+             mock.patch("debug_info.diag_collect.acknowledge",
+                        return_value=(0, "")) as mock_ack, \
+             mock.patch("debug_info.super"):
+            module = DebugArtifactCollector(MOD_NAME)
+            assert module.start_check(['{"component": "chassis"}']) == (0, '{"job": "x"}')
+            assert module.check_status(["/tmp/dump/x"]) == (0, "READY")
+            assert module.check_ack(["/tmp/dump/x"]) == (0, "")
+        mock_start.assert_called_once_with('{"component": "chassis"}', "lab-switch")
+        mock_status.assert_called_once_with("/tmp/dump/x")
+        mock_ack.assert_called_once_with("/tmp/dump/x")
