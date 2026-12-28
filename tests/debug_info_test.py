@@ -370,6 +370,32 @@ class TestDebugArtifactCollector:
             DebugArtifactCollector._save_persistent_storage("new.tar.gz")
         assert os.listdir(persistent_dir) == ["new.tar.gz"]
 
+    def test_save_persistent_removal_frees_no_space(self):
+        # The previous artifact has to go to make room, but removing it frees
+        # nothing (for example, the file is still open). Free space stays at
+        # 5, below 10 + 12, so the new artifact is not copied.
+        volatile_dir, persistent_dir, previous = self._make_persistent_layout()
+        with open(os.path.join(volatile_dir, "new.tar.gz"), "w") as f:
+            f.write("new artifact")
+        with self._patch_persistent(volatile_dir, persistent_dir), \
+             mock.patch("debug_info.shutil.disk_usage",
+                        return_value=(0, 0, 5)):
+            DebugArtifactCollector._save_persistent_storage("new.tar.gz")
+        assert not os.path.exists(os.path.join(persistent_dir, "new.tar.gz"))
+
+    def test_save_persistent_removal_failure_keeps_previous(self):
+        # rmtree() ignores errors. When the previous artifact cannot be
+        # removed, it stays and the new one is not copied.
+        volatile_dir, persistent_dir, previous = self._make_persistent_layout()
+        with open(os.path.join(volatile_dir, "new.tar.gz"), "w") as f:
+            f.write("new artifact")
+        with self._patch_persistent(volatile_dir, persistent_dir), \
+             mock.patch("debug_info.shutil.disk_usage",
+                        self._disk_usage_model(5, previous)), \
+             mock.patch("debug_info.shutil.rmtree"):
+            DebugArtifactCollector._save_persistent_storage("new.tar.gz")
+        assert os.listdir(persistent_dir) == ["previous.tar.gz"]
+
     def test_collect_teamdctl_get_portchannels_fails(self):
         with mock.patch("debug_info.SonicDbUtils.get_portchannels",
                         side_effect=Exception("DB error")), \

@@ -272,6 +272,16 @@ class DebugArtifactCollector(host_service.HostModule):
     # new one only fits once the previous one is gone.
     if free < required:
       shutil.rmtree(NONVOLATILE_ARTIFACT_DIR, ignore_errors=True)
+      # The check above counted the previous artifact's space as free. The
+      # removal may not release it, for example while the file is still open
+      # or when it could not be removed, so measure again.
+      _, _, free = shutil.disk_usage(NONVOLATILE_PARTITION)
+      if free < required:
+        logger.warning(
+            f"free space remaining on {NONVOLATILE_PARTITION} after removing "
+            f"the previous artifact is less than {required}:{free}. "
+            f"Not saving artifacts to persistent storage")
+        return
 
     try:
       DebugArtifactCollector._prepare_artifact_directory(NONVOLATILE_ARTIFACT_DIR)
