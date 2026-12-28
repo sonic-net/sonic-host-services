@@ -4,6 +4,7 @@ import sys
 import time
 import copy
 import socket
+import tempfile
 import swsscommon as swsscommon_package
 from sonic_py_common import device_info
 from swsscommon import swsscommon
@@ -73,6 +74,52 @@ class TestRunCmd(TestCase):
 class TestFeatureHandler(TestCase):
     """Test methods of `FeatureHandler` class.
     """
+    def test_invalid_feature_update_keeps_last_valid_configuration(self):
+        handler = featured.FeatureHandler(mock.MagicMock(), mock.MagicMock(), {}, False)
+        previous = featured.Feature('bgp', {'state': 'enabled'})
+        handler._cached_config['bgp'] = previous
+
+        with mock.patch.object(handler, 'update_systemd_config') as update_config, \
+             mock.patch.object(handler, 'update_feature_state') as update_state, \
+             mock.patch.object(featured.syslog, 'syslog') as log:
+            handler.handler('bgp', 'SET', {'state': 'disabled', 'delayed': 'invalid', 'auto_restart': 'enabled'})
+
+        update_config.assert_not_called()
+        update_state.assert_not_called()
+        self.assertIs(handler._cached_config['bgp'], previous)
+        log.assert_called_once_with(featured.syslog.LOG_ERR, 'Invalid FEATURE|bgp field delayed')
+
+    def test_invalid_feature_at_startup_does_not_block_valid_features(self):
+        handler = featured.FeatureHandler(mock.MagicMock(), mock.MagicMock(), {}, False)
+        features = {'bgp': {'state': 'invalid'}, 'swss': {'state': 'enabled'}}
+        with mock.patch.object(handler, 'update_systemd_config') as update_config, \
+             mock.patch.object(handler, 'update_feature_state') as update_state, \
+             mock.patch.object(handler, 'reload_systemd_config'), \
+             mock.patch.object(handler, 'sync_feature_scope'), \
+             mock.patch.object(handler, 'resync_feature_state'), \
+             mock.patch.object(handler, 'sync_feature_delay_state'):
+            handler.sync_state_field(features)
+
+        self.assertNotIn('bgp', handler._cached_config)
+        valid = handler._cached_config['swss']
+        update_config.assert_called_once_with(valid, reload=False)
+        update_state.assert_called_once_with(valid)
+
+    def test_template_payload_in_feature_field_is_not_evaluated(self):
+        handler = featured.FeatureHandler(mock.MagicMock(), mock.MagicMock(), {}, False)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = os.path.join(tmpdir, 'evaluated')
+            payload = "{{ self.__init__.__globals__.__builtins__.open(%r, 'w').write('x') }}" % marker
+            for field, suffix in (('state', 'enabled'), ('delayed', 'False'),
+                                  ('has_global_scope', 'True'), ('has_per_asic_scope', 'False')):
+                with self.subTest(field=field), \
+                     mock.patch.object(handler, 'update_systemd_config') as update_config, \
+                     mock.patch.object(featured.syslog, 'syslog') as log:
+                    handler.handler('bgp', 'SET', {'state': 'enabled', field: payload + suffix})
+                    update_config.assert_not_called()
+                    log.assert_called_once_with(featured.syslog.LOG_ERR, 'Invalid FEATURE|bgp field {}'.format(field))
+            self.assertFalse(os.path.exists(marker))
+
     def checks_config_table(self, feature_table, expected_table):
         """Compares `FEATURE` table in `CONFIG_DB` with expected output table.
 
