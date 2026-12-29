@@ -583,6 +583,60 @@ class TestHostcfgdDaemon(TestCase):
                 pass
             mocked_run_cmd.assert_has_calls([call(['systemctl', 'restart', 'resolv-config'], True, False)])
 
+    def test_memory_statistics_event(self):
+        """
+        A MEMORY_STATISTICS|memory_statistics row written by the CLI is applied
+        field by field: enabled starts the daemon, interval changes reload it.
+        """
+        memory_statistics = {
+            'memory_statistics': {
+                'enabled': 'true',
+                'sampling_interval': '7',
+                'retention_period': '10'
+            }
+        }
+        MockConfigDb.set_config_db(dict(HOSTCFG_DAEMON_CFG_DB, MEMORY_STATISTICS=memory_statistics))
+        MockConfigDb.event_queue = [('MEMORY_STATISTICS', 'memory_statistics')]
+        daemon = hostcfgd.HostConfigDaemon()
+        daemon.register_callbacks()
+        memstats = daemon.memorystatisticscfg
+        with mock.patch.object(memstats, 'restart_memory_statistics') as mock_restart, \
+             mock.patch.object(memstats, 'reload_memory_statistics') as mock_reload:
+            daemon.start()
+            mock_restart.assert_called_once()
+            self.assertEqual(mock_reload.call_count, 2)
+        self.assertEqual(memstats.cache, memory_statistics['memory_statistics'])
+
+    def test_memory_statistics_load(self):
+        """The initial MEMORY_STATISTICS|memory_statistics row is applied at startup."""
+        memory_statistics = {
+            'memory_statistics': {
+                'enabled': 'true',
+                'sampling_interval': '7',
+                'retention_period': '10'
+            }
+        }
+        daemon = hostcfgd.HostConfigDaemon()
+        daemon.aaacfg = mock.MagicMock()
+        daemon.iptables = mock.MagicMock()
+        daemon.passwcfg = mock.MagicMock()
+        daemon.dnscfg = mock.MagicMock()
+        memstats = daemon.memorystatisticscfg
+        with mock.patch('hostcfgd.subprocess'), \
+             mock.patch.object(memstats, 'restart_memory_statistics') as mock_restart, \
+             mock.patch.object(memstats, 'reload_memory_statistics') as mock_reload:
+            daemon.load(dict(HOSTCFG_DAEMON_INIT_CFG_DB, MEMORY_STATISTICS=memory_statistics))
+            mock_restart.assert_called_once()
+            self.assertEqual(mock_reload.call_count, 2)
+        self.assertEqual(memstats.cache, memory_statistics['memory_statistics'])
+
+    def test_memory_statistics_event_other_key_ignored(self):
+        """Only the memory_statistics row of MEMORY_STATISTICS is applied."""
+        daemon = hostcfgd.HostConfigDaemon()
+        with mock.patch.object(daemon.memorystatisticscfg, 'memory_statistics_update') as mock_update:
+            daemon.memory_statistics_handler('other', 'SET', {'enabled': 'true'})
+            mock_update.assert_not_called()
+
 class TestRunCmd:
     """Tests for the run_cmd family error handling.
 
@@ -1049,7 +1103,7 @@ class TestMemoryStatisticsCfgd(TestCase):
         with mock.patch.object(daemon.memorystatisticscfg, 'memory_statistics_update',
                              side_effect=Exception("Handler error")):
             with mock.patch('hostcfgd.syslog.syslog') as mock_syslog:
-                daemon.memory_statistics_handler('enabled', None, 'true')
+                daemon.memory_statistics_handler('memory_statistics', 'SET', {'enabled': 'true'})
                 mock_syslog.assert_any_call(mock.ANY,
                     "MemoryStatisticsCfg: Error while handling memory statistics update: Handler error")
 

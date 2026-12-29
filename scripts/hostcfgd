@@ -2564,7 +2564,7 @@ class HostConfigDaemon:
         self.kdumpCfg.load(kdump)
         self.passwcfg.load(passwh)
         self.sshscfg.load(ssh_server)
-        self.memorystatisticscfg.load(memory_statistics)
+        self.memorystatisticscfg.load(memory_statistics.get('memory_statistics', {}))
         self.devmetacfg.load(dev_meta)
         self.mgmtifacecfg.load(mgmt_ifc, mgmt_vrf)
         self.rsyslogcfg.load(syslog_cfg, syslog_srv)
@@ -2697,8 +2697,12 @@ class HostConfigDaemon:
 
     def memory_statistics_handler(self, key, op, data):
         syslog.syslog(syslog.LOG_INFO, 'Memory_Statistics handler...')
+        if key != 'memory_statistics':
+            syslog.syslog(syslog.LOG_ERR, f"MemoryStatisticsCfg: Ignoring unsupported key '{key}'.")
+            return
         try:
-            self.memorystatisticscfg.memory_statistics_update(key, data)
+            for field, value in data.items():
+                self.memorystatisticscfg.memory_statistics_update(field, value)
         except Exception as e:
             syslog.syslog(syslog.LOG_ERR, f"MemoryStatisticsCfg: Error while handling memory statistics update: {e}")
 
