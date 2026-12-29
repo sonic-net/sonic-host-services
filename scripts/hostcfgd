@@ -2153,11 +2153,18 @@ class MemoryStatisticsCfg:
     on those updates, performs actions such as restarting, shutting down, or reloading the daemon.
     Attributes:
         VALID_KEYS (list): List of valid configuration keys ("enabled", "sampling_interval", "retention_period").
+        DEFAULTS (dict): Value of each key when it is absent from ConfigDB (the YANG defaults).
         PID_FILE_PATH (str): Path where the daemon’s process ID (PID) is stored.
-        DAEMON_EXEC_PATH (str): Path to the executable file of the memory statistics daemon.
-        DAEMON_PROCESS_NAME (str): Name of the daemon process used for validation.
+        DAEMON_EXEC_PATH (str): Path to the executable file of the memory statistics daemon; the PID check
+                                looks for it in the process command line.
+        DAEMON_PROCESS_NAME (str): Name of the daemon used in log messages.
     """
     VALID_KEYS = ["enabled", "sampling_interval", "retention_period"]
+    DEFAULTS = {
+        "enabled": "false",
+        "sampling_interval": "5",
+        "retention_period": "15"
+    }
     PID_FILE_PATH = '/var/run/memory_statistics_daemon.pid'
     DAEMON_EXEC_PATH = '/usr/bin/memory_statistics_service.py'
     DAEMON_PROCESS_NAME = 'memory_statistics_service.py'
@@ -2169,11 +2176,7 @@ class MemoryStatisticsCfg:
             config_db (object): Instance of the configuration database (ConfigDB) used to retrieve and
                                 apply configuration changes.
         """
-        self.cache = {
-            "enabled": "false",
-            "sampling_interval": "5",
-            "retention_period": "15"
-        }
+        self.cache = dict(self.DEFAULTS)
         self.config_db = config_db
 
     def load(self, memory_statistics_config: dict):
@@ -2297,7 +2300,8 @@ class MemoryStatisticsCfg:
                 pid = int(pid_file.read().strip())
             if psutil.pid_exists(pid):
                 process = psutil.Process(pid)
-                if process.name() == self.DAEMON_PROCESS_NAME:
+                # name() is 'python3' or the script name cut to 15 characters, so match the command line.
+                if self.DAEMON_EXEC_PATH in process.cmdline():
                     return pid
                 else:
                     syslog.syslog(syslog.LOG_WARNING, f"MemoryStatisticsCfg: PID {pid} does not correspond to {self.DAEMON_PROCESS_NAME}.")
@@ -2564,7 +2568,7 @@ class HostConfigDaemon:
         self.kdumpCfg.load(kdump)
         self.passwcfg.load(passwh)
         self.sshscfg.load(ssh_server)
-        self.memorystatisticscfg.load(memory_statistics)
+        self.memorystatisticscfg.load(memory_statistics.get('memory_statistics', {}))
         self.devmetacfg.load(dev_meta)
         self.mgmtifacecfg.load(mgmt_ifc, mgmt_vrf)
         self.rsyslogcfg.load(syslog_cfg, syslog_srv)
@@ -2697,8 +2701,14 @@ class HostConfigDaemon:
 
     def memory_statistics_handler(self, key, op, data):
         syslog.syslog(syslog.LOG_INFO, 'Memory_Statistics handler...')
+        if key != 'memory_statistics':
+            syslog.syslog(syslog.LOG_ERR, f"MemoryStatisticsCfg: Ignoring unsupported key '{key}'.")
+            return
+        # A field or row removed from ConfigDB falls back to its default.
+        row = {**self.memorystatisticscfg.DEFAULTS, **data}
         try:
-            self.memorystatisticscfg.memory_statistics_update(key, data)
+            for field, value in row.items():
+                self.memorystatisticscfg.memory_statistics_update(field, value)
         except Exception as e:
             syslog.syslog(syslog.LOG_ERR, f"MemoryStatisticsCfg: Error while handling memory statistics update: {e}")
 

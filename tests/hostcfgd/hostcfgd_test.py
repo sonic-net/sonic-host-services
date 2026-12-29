@@ -583,6 +583,85 @@ class TestHostcfgdDaemon(TestCase):
                 pass
             mocked_run_cmd.assert_has_calls([call(['systemctl', 'restart', 'resolv-config'], True, False)])
 
+    def test_memory_statistics_event(self):
+        """
+        A MEMORY_STATISTICS|memory_statistics row written by the CLI is applied
+        field by field: enabled starts the daemon, interval changes reload it.
+        """
+        memory_statistics = {
+            'memory_statistics': {
+                'enabled': 'true',
+                'sampling_interval': '7',
+                'retention_period': '10'
+            }
+        }
+        MockConfigDb.set_config_db(dict(HOSTCFG_DAEMON_CFG_DB, MEMORY_STATISTICS=memory_statistics))
+        MockConfigDb.event_queue = [('MEMORY_STATISTICS', 'memory_statistics')]
+        daemon = hostcfgd.HostConfigDaemon()
+        daemon.register_callbacks()
+        memstats = daemon.memorystatisticscfg
+        with mock.patch.object(memstats, 'restart_memory_statistics') as mock_restart, \
+             mock.patch.object(memstats, 'reload_memory_statistics') as mock_reload:
+            daemon.start()
+            mock_restart.assert_called_once()
+            self.assertEqual(mock_reload.call_count, 2)
+        self.assertEqual(memstats.cache, memory_statistics['memory_statistics'])
+
+    def test_memory_statistics_load(self):
+        """The initial MEMORY_STATISTICS|memory_statistics row is applied at startup."""
+        memory_statistics = {
+            'memory_statistics': {
+                'enabled': 'true',
+                'sampling_interval': '7',
+                'retention_period': '10'
+            }
+        }
+        daemon = hostcfgd.HostConfigDaemon()
+        daemon.aaacfg = mock.MagicMock()
+        daemon.iptables = mock.MagicMock()
+        daemon.passwcfg = mock.MagicMock()
+        daemon.dnscfg = mock.MagicMock()
+        memstats = daemon.memorystatisticscfg
+        with mock.patch('hostcfgd.subprocess'), \
+             mock.patch.object(memstats, 'restart_memory_statistics') as mock_restart, \
+             mock.patch.object(memstats, 'reload_memory_statistics') as mock_reload:
+            daemon.load(dict(HOSTCFG_DAEMON_INIT_CFG_DB, MEMORY_STATISTICS=memory_statistics))
+            mock_restart.assert_called_once()
+            self.assertEqual(mock_reload.call_count, 2)
+        self.assertEqual(memstats.cache, memory_statistics['memory_statistics'])
+
+    def test_memory_statistics_event_other_key_ignored(self):
+        """Only the memory_statistics row of MEMORY_STATISTICS is applied."""
+        daemon = hostcfgd.HostConfigDaemon()
+        with mock.patch.object(daemon.memorystatisticscfg, 'memory_statistics_update') as mock_update:
+            daemon.memory_statistics_handler('other', 'SET', {'enabled': 'true'})
+            mock_update.assert_not_called()
+
+    def test_memory_statistics_event_row_deleted(self):
+        """Deleting the memory_statistics row stops the daemon and restores the defaults."""
+        daemon = hostcfgd.HostConfigDaemon()
+        memstats = daemon.memorystatisticscfg
+        memstats.cache = {'enabled': 'true', 'sampling_interval': '7', 'retention_period': '10'}
+        with mock.patch.object(memstats, 'shutdown_memory_statistics') as mock_shutdown, \
+             mock.patch.object(memstats, 'reload_memory_statistics') as mock_reload:
+            daemon.memory_statistics_handler('memory_statistics', 'DEL', {})
+            mock_shutdown.assert_called_once()
+            self.assertEqual(mock_reload.call_count, 2)
+        self.assertEqual(memstats.cache, hostcfgd.MemoryStatisticsCfg.DEFAULTS)
+
+    def test_memory_statistics_event_enabled_removed(self):
+        """Removing the enabled field from the row stops the daemon (YANG default false)."""
+        daemon = hostcfgd.HostConfigDaemon()
+        memstats = daemon.memorystatisticscfg
+        memstats.cache = {'enabled': 'true', 'sampling_interval': '7', 'retention_period': '10'}
+        with mock.patch.object(memstats, 'shutdown_memory_statistics') as mock_shutdown, \
+             mock.patch.object(memstats, 'reload_memory_statistics') as mock_reload:
+            daemon.memory_statistics_handler('memory_statistics', 'SET',
+                                             {'sampling_interval': '7', 'retention_period': '10'})
+            mock_shutdown.assert_called_once()
+            mock_reload.assert_not_called()
+        self.assertEqual(memstats.cache['enabled'], 'false')
+
 class TestRunCmd:
     """Tests for the run_cmd family error handling.
 
@@ -799,7 +878,8 @@ class TestMemoryStatisticsCfgd(TestCase):
         Verifies proper PID retrieval when daemon is running correctly.
         """
         mock_process = mock.Mock()
-        mock_process.name.return_value = "memory_statistics_service.py"
+        mock_process.name.return_value = "python3"
+        mock_process.cmdline.return_value = ["python3", "/usr/bin/memory_statistics_service.py"]
 
         with mock.patch('builtins.open', mock.mock_open(read_data="123")), \
              mock.patch('hostcfgd.psutil.pid_exists', return_value=True), \
@@ -834,11 +914,11 @@ class TestMemoryStatisticsCfgd(TestCase):
     @mock.patch('hostcfgd.psutil.Process')
     def test_get_memory_statistics_pid_wrong_process(self, mock_process, mock_pid_exists):
         """
-        Test PID retrieval when process exists but name doesn't match expected daemon name.
+        Test PID retrieval when process exists but its command line does not run the expected daemon.
         Verifies proper handling when PID belongs to a different process than the memory statistics daemon.
         """
         mock_process_instance = mock.Mock()
-        mock_process_instance.name.return_value = "wrong_process"
+        mock_process_instance.cmdline.return_value = ["python3", "/usr/bin/wrong_process.py"]
         mock_process.return_value = mock_process_instance
 
         mock_open = mock.mock_open(read_data="123")
@@ -1049,7 +1129,7 @@ class TestMemoryStatisticsCfgd(TestCase):
         with mock.patch.object(daemon.memorystatisticscfg, 'memory_statistics_update',
                              side_effect=Exception("Handler error")):
             with mock.patch('hostcfgd.syslog.syslog') as mock_syslog:
-                daemon.memory_statistics_handler('enabled', None, 'true')
+                daemon.memory_statistics_handler('memory_statistics', 'SET', {'enabled': 'true'})
                 mock_syslog.assert_any_call(mock.ANY,
                     "MemoryStatisticsCfg: Error while handling memory statistics update: Handler error")
 
@@ -1068,7 +1148,7 @@ class TestMemoryStatisticsCfgd(TestCase):
         Ensures proper validation of daemon process identity.
         """
         mock_process = mock.Mock()
-        mock_process.name.return_value = "wrong_process_name"
+        mock_process.cmdline.return_value = ["wrong_process_name"]
 
         with mock.patch('builtins.open', mock.mock_open(read_data="123")), \
              mock.patch('hostcfgd.psutil.pid_exists', return_value=True), \
