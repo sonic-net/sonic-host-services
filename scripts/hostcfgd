@@ -937,10 +937,12 @@ class AaaCfg(object):
             f.write(nss_radius_conf)
 
         # Create the per server pam_radius_auth.conf
+        pam_radius_auth_files = set()
         if radsrvs_conf:
             for srv in radsrvs_conf:
                 # Configuration File
                 pam_radius_auth_file = RADIUS_PAM_AUTH_CONF_DIR + srv['ip'] + "_" + srv['auth_port'] + ".conf"
+                pam_radius_auth_files.add(pam_radius_auth_file)
                 template_file = os.path.abspath(PAM_RADIUS_AUTH_CONF_TEMPLATE)
                 template = env.get_template(template_file)
                 pam_radius_auth_conf = template.render(server=srv)
@@ -949,6 +951,15 @@ class AaaCfg(object):
                 os.chmod(pam_radius_auth_file, 0o600)
                 with open(pam_radius_auth_file, 'w+') as f:
                     f.write(pam_radius_auth_conf)
+
+        # Remove the per server pam_radius_auth.conf of removed servers
+        if os.path.isdir(RADIUS_PAM_AUTH_CONF_DIR):
+            for filename in os.listdir(RADIUS_PAM_AUTH_CONF_DIR):
+                pam_radius_auth_file = RADIUS_PAM_AUTH_CONF_DIR + filename
+                if re.fullmatch(r'.+_[0-9]+\.conf', filename) and \
+                        pam_radius_auth_file not in pam_radius_auth_files and \
+                        os.path.isfile(pam_radius_auth_file):
+                    os.remove(pam_radius_auth_file)
 
         # Start the statistics service. Only RADIUS implemented
         if ('radius' in authentication['login']) and ('statistics' in radius_global) and \
