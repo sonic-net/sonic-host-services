@@ -60,6 +60,7 @@ def read_reboot_cause_files_and_save_to_db(device='npu'):
     TIME_SORTED_FULL_REBOOT_FILE_LIST = sorted(REBOOT_FILE_LIST, key=os.path.getmtime, reverse=True)
 
     data = []
+    retained_keys = set()
     # Read each sorted previous reboot cause file and update the state db with previous reboot cause information
     for i in range(min(MAX_HISTORY_FILES, len(TIME_SORTED_FULL_REBOOT_FILE_LIST))):
         x = TIME_SORTED_FULL_REBOOT_FILE_LIST[i]
@@ -79,9 +80,22 @@ def read_reboot_cause_files_and_save_to_db(device='npu'):
                                  else DPU_REBOOT_CAUSE_DB_FIELDS)
                     for field in db_fields:
                         db.set(table, _hash, field, data.get(field, ''))
+                    retained_keys.add(_hash)
                 except json.decoder.JSONDecodeError as je:
                     sonic_logger.log_error("Unable to process reload cause file {}: {}".format(x, je))
                     pass
+
+    # Delete the rows of pruned history files, so the db mirrors the files
+    if device == 'npu':
+        key_pattern = '{}|*'.format(REBOOT_CAUSE_TABLE_NAME)
+        # npu keys are REBOOT_CAUSE|<gen_time>; leave module-scoped keys alone
+        expected_separators = 1
+    else:
+        key_pattern = '{}|{}|*'.format(REBOOT_CAUSE_TABLE_NAME, device.upper())
+        expected_separators = 2
+    for key in db.keys(table, key_pattern) or []:
+        if key not in retained_keys and key.count('|') == expected_separators:
+            db.delete(table, key)
 
     if len(TIME_SORTED_FULL_REBOOT_FILE_LIST) > MAX_HISTORY_FILES:
         for i in range(len(TIME_SORTED_FULL_REBOOT_FILE_LIST)):
