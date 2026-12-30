@@ -161,6 +161,50 @@ class TestHostcfgdRADIUS(TestCase):
         self.assertIn('/radius.example.com_1812.conf', common_auth)
         self.assertIn('[radius.example.com]:1812', server_config)
 
+    @parameterized.expand([
+        ('server_deleted', [('192.0.2.2', {})], ['192.0.2.1_1812.conf']),
+        ('auth_port_removed', [('192.0.2.2', {'passkey': 'pass2'})],
+         ['192.0.2.1_1812.conf', '192.0.2.2_1812.conf']),
+        ('all_servers_deleted', [('192.0.2.1', {}), ('192.0.2.2', {})], []),
+    ])
+    def test_radius_server_removal_deletes_pam_radius_auth_conf(self, test_name, updates, expected):
+        op_path = output_path + "/RADIUS_" + test_name
+        shutil.rmtree(op_path, ignore_errors=True)
+        os.mkdir(op_path)
+        os.mkdir(op_path + "/statistics")
+        shutil.copyfile(sample_output_path + "/RADIUS/sshd.old", op_path + "/sshd")
+        shutil.copyfile(sample_output_path + "/RADIUS/login.old", op_path + "/login")
+
+        with mock.patch.multiple(
+                hostcfgd,
+                PAM_AUTH_CONF_TEMPLATE=templates_path + "/common-auth-sonic.j2",
+                NSS_TACPLUS_CONF_TEMPLATE=templates_path + "/tacplus_nss.conf.j2",
+                NSS_RADIUS_CONF_TEMPLATE=templates_path + "/radius_nss.conf.j2",
+                PAM_RADIUS_AUTH_CONF_TEMPLATE=templates_path + "/pam_radius_auth.conf.j2",
+                PAM_AUTH_CONF=op_path + "/common-auth-sonic",
+                PAM_SESSION_CONF=op_path + "/common-session",
+                NSS_TACPLUS_CONF=op_path + "/tacplus_nss.conf",
+                NSS_RADIUS_CONF=op_path + "/radius_nss.conf",
+                NSS_CONF=op_path + "/nsswitch.conf",
+                ETC_PAMD_SSHD=op_path + "/sshd",
+                ETC_PAMD_LOGIN=op_path + "/login",
+                RADIUS_PAM_AUTH_CONF_DIR=op_path + "/"), \
+                mock.patch.object(hostcfgd.subprocess, 'check_call'):
+            aaa = hostcfgd.AaaCfg(None)
+            aaa.load({'authentication': {'login': 'radius,local'}}, {}, {}, {},
+                     {'192.0.2.1': {'passkey': 'pass1'},
+                      '192.0.2.2': {'auth_port': '1645', 'passkey': 'pass2'}}, {}, {})
+            self.assertTrue(os.path.isfile(op_path + "/192.0.2.2_1645.conf"))
+
+            for key, data in updates:
+                aaa.radius_server_update(key, data)
+
+        conf_files = sorted(name for name in os.listdir(op_path) if name.startswith('192.0.2.'))
+        self.assertEqual(conf_files, expected)
+        self.assertTrue(os.path.isdir(op_path + "/statistics"))
+        self.assertTrue(os.path.isfile(op_path + "/radius_nss.conf"))
+        self.assertTrue(os.path.isfile(op_path + "/tacplus_nss.conf"))
+
 
     @parameterized.expand(HOSTCFGD_TEST_RADIUS_VECTOR)
     def test_hostcfgd_radius(self, test_name, test_data):
